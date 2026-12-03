@@ -1,4 +1,4 @@
-# Unreleased changes on `dev` (since v0.2.0)
+# Unreleased changes (since v0.2.0)
 
 Two defaults change results: diffusion now uses the enhanced model, and RiteWeight
 and VCN use sequential internal coordinates. NAMD remains the default MD engine;

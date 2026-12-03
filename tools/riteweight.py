@@ -9,12 +9,14 @@ from typing import Dict, List, Tuple, Optional, Any
 import numpy as np
 import pandas as pd
 from scipy.linalg import eig
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 from scipy import ndimage
 from scipy.interpolate import interpn
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
-from common.feature_contract import FEATURE_SCHEMA
+from common.feature_contract import feature_schema, zmatrix_banner
 from common.config import check_diffusion_topology_path, normalize_config_aliases
 from tools.frame_weights import segment_weights_to_frame_weights
 from tools.tensor_table import save_tensor_table
@@ -34,7 +36,7 @@ try:
 except ImportError as e:
     raise SystemExit("Need mdtraj. Install: pip install mdtraj") from e
 
-from vcn.zmatrix import get_minimal_internal_coordinates
+from vcn.zmatrix import get_minimal_internal_coordinates, sincos_column_pairs, zmatrix_scheme_name
 
 KB_KCAL_PER_MOL_K = 0.00198720425864083
 
@@ -137,21 +139,24 @@ def dedup_columns_keep_first(cols: List[str]) -> List[str]:
             out.append(c)
     return out
 
-def determine_AB_functor(basin_A, basin_B, basin_size):
+def determine_AB_functor(basin_A, basin_B, basin_size, basin_size_B=None):
+    """Box basins: |x - center| <= half-width per CV. basin_size_B defaults to basin_size."""
     basin_A = np.asarray(basin_A, float)
     basin_B = np.asarray(basin_B, float)
-    if np.isscalar(basin_size):
-        basin_size = np.full_like(basin_A, float(basin_size))
-    else:
-        basin_size = np.asarray(basin_size, float)
 
-    def in_basin(x, center):
-        return np.all(np.abs(np.asarray(x, float) - center) <= basin_size)
+    def half_widths(size):
+        return np.full_like(basin_A, float(size)) if np.isscalar(size) else np.asarray(size, float)
+
+    size_A = half_widths(basin_size)
+    size_B = half_widths(basin_size if basin_size_B is None else basin_size_B)
+
+    def in_basin(x, center, size):
+        return np.all(np.abs(np.asarray(x, float) - center) <= size)
 
     def determine_AB(x):
-        if in_basin(x, basin_A):
+        if in_basin(x, basin_A, size_A):
             return "A"
-        if in_basin(x, basin_B):
+        if in_basin(x, basin_B, size_B):
             return "B"
         return "M"
 
@@ -206,7 +211,7 @@ def resolve_zmat_atoms(
 
     return ao
 
-def features_internal_zmat(traj: "md.Trajectory", atom_order: List[int]) -> np.ndarray:
+def features_internal_zmat(traj: "md.Trajectory", atom_order: List[int], scheme: Optional[str] = None) -> np.ndarray:
     """
     Return the exact internal-coordinate representation used by VCN.
 
@@ -217,8 +222,26 @@ def features_internal_zmat(traj: "md.Trajectory", atom_order: List[int]) -> np.n
     ao = list(map(int, atom_order))
     if len(ao) < 4:
         raise ValueError("internal_zmat needs N>=4 atoms.")
-    _, values = get_minimal_internal_coordinates(traj, [index + 1 for index in ao])
+    _, values = get_minimal_internal_coordinates(traj, [index + 1 for index in ao], scheme=scheme)
     return values
+
+
+def standardize_for_clustering(X: np.ndarray, sincos_pairs: List[Tuple[int, int]], eps: float = 1e-12) -> np.ndarray:
+    """Scale features so every coordinate contributes comparably to Euclidean cluster distances.
+
+    Plain columns are z-scored. Each (sin, cos) pair of a dihedral is centred and divided
+    by one common factor sqrt(var sin + var cos), so the circle stays a circle and the
+    distance stays continuous across +-pi. Only used for the RiteWeight partition; the
+    cached features and the VCN inputs keep their physical values.
+    """
+    Z = np.asarray(X, dtype=np.float64)
+    mu = Z.mean(axis=0)
+    sd = Z.std(axis=0)
+    for i, j in sincos_pairs:
+        common = np.sqrt(sd[i] ** 2 + sd[j] ** 2)
+        sd[i] = sd[j] = common
+    sd = np.where(sd > eps, sd, 1.0)
+    return (Z - mu) / sd
 
 
 # =========================================================
@@ -226,21 +249,24 @@ def features_internal_zmat(traj: "md.Trajectory", atom_order: List[int]) -> np.n
 # =========================================================
 
 def assign_clusters_random_centers(X: np.ndarray, n_clusters: int, rng: np.random.Generator) -> np.ndarray:
+    """Voronoi labels for n_clusters random frames as centres (exact nearest centre, Euclidean).
+
+    KD-tree query on all cores: same labels as the dense distance matrix, but ~10-500x faster
+    because MD frames lie on a low-dimensional manifold even when the feature vector is long.
+    """
     M = X.shape[0]
     if n_clusters >= M:
         raise ValueError(f"n_clusters ({n_clusters}) must be < #configs ({M}).")
     center_idx = rng.choice(M, size=n_clusters, replace=False)
-    C = X[center_idx]
-    x2 = np.sum(X * X, axis=1, keepdims=True)
-    c2 = np.sum(C * C, axis=1, keepdims=True).T
-    d2 = x2 + c2 - 2.0 * (X @ C.T)
-    return np.argmin(d2, axis=1).astype(np.int32)
+    _, labels = cKDTree(X[center_idx]).query(X, k=1, workers=-1)
+    return labels.astype(np.int32, copy=False)
 
 def build_transition_matrix(start_labels, end_labels, w, n_clusters, eps=1e-15):
     T_num = np.zeros((n_clusters, n_clusters), dtype=np.float64)
     wI = np.zeros(n_clusters, dtype=np.float64)
-    np.add.at(wI, start_labels, w)
-    np.add.at(T_num, (start_labels, end_labels), w)
+    wI[:] = np.bincount(start_labels, weights=w, minlength=n_clusters)
+    T_num[:] = np.bincount(np.asarray(start_labels, np.int64) * n_clusters + end_labels,
+                           weights=w, minlength=n_clusters * n_clusters).reshape(n_clusters, n_clusters)
     T = T_num / (wI[:, None] + eps)
     zero = wI <= eps
     if np.any(zero):
@@ -251,15 +277,106 @@ def build_transition_matrix(start_labels, end_labels, w, n_clusters, eps=1e-15):
     T = T / (rs + eps)
     return T, wI
 
-def stationary_distribution(T):
-    vals, vecs = eig(T.T)
-    idx = np.argmin(np.abs(vals - 1.0))
-    v = np.real(vecs[:, idx])
-    v = np.abs(v)
-    s = v.sum()
-    if s <= 0:
+def _perron_left_eigenvector(T_sub: np.ndarray) -> np.ndarray:
+    """Left eigenvector for eigenvalue 1 of an irreducible row-stochastic matrix.
+
+    Solves pi (T - I) = 0 with sum(pi) = 1 directly (O(n^3) LU, much cheaper than a full eig);
+    falls back to eig if the solve is singular or gives a clearly negative/non-finite vector.
+    """
+    n = T_sub.shape[0]
+    if n == 1:
+        return np.ones(1)
+    A = T_sub.T - np.eye(n)
+    A[-1, :] = 1.0
+    b = np.zeros(n); b[-1] = 1.0
+    try:
+        v = np.linalg.solve(A, b)
+        if np.all(np.isfinite(v)) and v.min() >= -1e-10 * max(v.max(), 1e-300):
+            v = np.clip(v, 0.0, None); s = float(v.sum())
+            if s > 0.0:
+                return v / s
+    except np.linalg.LinAlgError:
+        pass
+    vals, vecs = eig(T_sub.T)
+    idx = int(np.argmin(np.abs(vals - 1.0)))
+    v = np.abs(np.real(vecs[:, idx]))
+    s = float(v.sum())
+    if not np.isfinite(s) or s <= 0.0:
         raise RuntimeError("Invalid stationary distribution.")
     return v / s
+
+
+def stationary_distribution(T: np.ndarray, wI: Optional[np.ndarray] = None, eps: float = 1e-12) -> np.ndarray:
+    """Long-time distribution reached from the current cluster weights ``wI``.
+
+    In the ergodic case (one strongly connected component spanning all clusters)
+    this is the Perron-Frobenius left eigenvector of T. Otherwise, only clusters
+    that contain segment starts (wI > eps) are used, so empty clusters cannot act
+    as absorbing states. Transient clusters, which trajectories leave without
+    returning, get zero weight; their mass flows to the closed classes with the
+    absorption probabilities of the chain. Each closed class keeps its own mass plus
+    the mass it absorbs, spread by its own stationary vector. With a single closed
+    class this equals the unique stationary distribution of the active chain.
+    """
+    n = T.shape[0]
+    if wI is not None:
+        active = np.where(wI > eps)[0]
+        if active.size == 0:
+            active = np.arange(n)
+    else:
+        active = np.arange(n)
+    mass0 = (np.asarray(wI, dtype=np.float64)[active] if wI is not None
+             else np.ones(active.size, dtype=np.float64))
+
+    Ta = np.array(T[np.ix_(active, active)], dtype=np.float64)
+    n_comp, comp_lbl = connected_components(Ta > 1e-15, directed=True, connection="strong")
+    if n_comp == 1 and active.size == n:
+        return _perron_left_eigenvector(T)
+
+    # Transitions into clusters without segment starts leave the active chain;
+    # renormalize, and let a cluster with no remaining exit keep its mass.
+    rs = Ta.sum(axis=1)
+    dead = rs <= 1e-15
+    Ta[~dead] /= rs[~dead, None]
+    Ta[dead, :] = 0.0
+    Ta[dead, dead] = 1.0
+
+    # A component is closed when no transition leaves it.
+    leaves = np.zeros(n_comp, dtype=bool)
+    rows, cols = np.nonzero(Ta > 1e-15)
+    cross = comp_lbl[rows] != comp_lbl[cols]
+    leaves[comp_lbl[rows[cross]]] = True
+    closed_state = ~leaves[comp_lbl]
+
+    absorbed = mass0 * closed_state
+    transient = np.where(~closed_state)[0]
+    if transient.size:
+        closed = np.where(closed_state)[0]
+        Q = Ta[np.ix_(transient, transient)]
+        R = Ta[np.ix_(transient, closed)]
+        # Mass first entering each closed cluster: m_T (I - Q)^-1 R.
+        entry = np.linalg.solve((np.eye(transient.size) - Q).T, mass0[transient])
+        absorbed[closed] += entry @ R
+
+    pi_active = np.zeros(active.size, dtype=np.float64)
+    for c in np.unique(comp_lbl[closed_state]):
+        nodes = np.where(comp_lbl == c)[0]
+        mass = float(absorbed[nodes].sum())
+        if mass <= 0.0:
+            continue
+        if nodes.size == 1:
+            pi_active[nodes[0]] = mass
+            continue
+        pi_active[nodes] = _perron_left_eigenvector(Ta[np.ix_(nodes, nodes)]) * mass
+
+    pi = np.zeros(n, dtype=np.float64)
+    pi[active] = pi_active
+    s = float(pi.sum())
+    if not np.isfinite(s) or s <= 0.0:
+        if wI is not None and float(np.sum(wI)) > 0.0:
+            return np.asarray(wI, dtype=np.float64) / float(np.sum(wI))
+        raise RuntimeError("Invalid stationary distribution.")
+    return pi / s
 
 @dataclass
 class RiteWeightResult:
@@ -286,12 +403,16 @@ def riteweight(X, seg_start_idx, seg_end_idx, n_clusters, n_iter, tol, tol_windo
         end_lab = labels[seg_end_idx]
 
         T, wI = build_transition_matrix(start_lab, end_lab, w, n_clusters)
-        pi = stationary_distribution(T)
+        pi = stationary_distribution(T, wI=wI)
 
         scale = pi / (wI + 1e-15)
         w_new = w * scale[start_lab]
         w_new = np.clip(w_new, 0.0, np.inf)
-        w_new /= w_new.sum()
+        w_sum = float(w_new.sum())
+        if not np.isfinite(w_sum) or w_sum <= 0.0:
+            w_new = w.copy()
+        else:
+            w_new /= w_sum
 
         delta = float(np.sum(np.abs(w_new - w_prev)))
         delta_hist.append(delta)
@@ -493,7 +614,7 @@ def cache_meta_dict(mode: str, cfg_features: dict, top_path: str, stride: int,
     """Minimal metadata to validate cache reproducibility."""
     meta = {
         "mode": mode,
-        "feature_schema": FEATURE_SCHEMA,
+        "feature_schema": feature_schema(cfg_features.get("internal_zmat", {}).get("scheme")),
         "top": os.path.abspath(top_path),
         "top_size": os.path.getsize(top_path),
         "top_mtime_ns": os.stat(top_path).st_mtime_ns,
@@ -743,7 +864,7 @@ def load_or_compute_features_with_cache(
             traj = traj[:nF]
 
         if feat_mode in ("internal_zmat", "internal_zmat_cached"):
-            X = features_internal_zmat(traj, zmat_atom_order)
+            X = features_internal_zmat(traj, zmat_atom_order, scheme=feats_cfg.get("internal_zmat", {}).get("scheme"))
         elif feat_mode == "distances":
             X = features_distances(traj, atom_pairs)
         else:
@@ -899,12 +1020,13 @@ def write_diffusion_training_data(
     dcd_path: str,
     topology_path: str,
     chunk_size: int,
+    reference_path: Optional[str] = None,
     reference_topology_path: Optional[str] = None,
 ):
     """RMSD-align RiteWeight frames, then write a selected DCD and PSF.
 
-    With a reference, the PSF reproduces the diffusion model's training
-    topology, so a warm-started model sees identical names and bonds.
+    With a reference topology, the PSF reproduces the diffusion model's
+    training topology, so a warm-started model sees identical names and bonds.
     """
     check_diffusion_topology_path(topology_path)
     topology = quiet_md_load_topology(top_path)
@@ -922,7 +1044,39 @@ def write_diffusion_training_data(
             f"{alignment_atomselect!r} matched {len(alignment_indices)}."
         )
 
-    reference = quiet_md_load_frame(used_pairs[0][0], 0, top=top_path)
+    if reference_path:
+        if not os.path.isfile(reference_path):
+            raise FileNotFoundError(
+                f"Canonical diffusion reference not found: {reference_path}"
+            )
+        # Only the coordinates are used: the canonical atoms follow the model
+        # topology, which the PDB stores with truncated residue names.
+        reference = quiet_md_load(reference_path)
+        if reference.n_atoms != len(atom_indices):
+            raise ValueError(
+                f"Canonical diffusion reference {reference_path} has "
+                f"{reference.n_atoms} atoms, but the diffusion export has "
+                f"{len(atom_indices)}."
+            )
+        export_position = {
+            int(source_index): position
+            for position, source_index in enumerate(atom_indices)
+        }
+        alignment_indices = np.asarray(
+            [int(index) for index in alignment_indices if int(index) in export_position],
+            dtype=int,
+        )
+        if len(alignment_indices) < 3:
+            raise ValueError(
+                "Fewer than three alignment atoms are part of the diffusion "
+                "export and its canonical reference."
+            )
+        reference_alignment_indices = np.asarray(
+            [export_position[int(index)] for index in alignment_indices], dtype=int
+        )
+    else:
+        reference = quiet_md_load_frame(used_pairs[0][0], 0, top=top_path)
+        reference_alignment_indices = alignment_indices
     if reference.n_frames != 1:
         raise RuntimeError("Could not load the diffusion RMSD reference frame.")
 
@@ -949,7 +1103,11 @@ def write_diffusion_training_data(
             ):
                 # Calculate the rigid fit from the alignment selection, then
                 # apply that transform to every atom before selecting output.
-                chunk.superpose(reference, atom_indices=alignment_indices)
+                chunk.superpose(
+                    reference,
+                    atom_indices=alignment_indices,
+                    ref_atom_indices=reference_alignment_indices,
+                )
                 selected = chunk.atom_slice(atom_indices)
                 if selected.unitcell_lengths is None:
                     writer.write(selected.xyz * 10.0)  # MDTraj stores xyz in nm; DCD writer expects Å.
@@ -1046,11 +1204,13 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
             )
         if len(basin_A) != len(cvs_to_label) or len(basin_B) != len(cvs_to_label):
             raise ValueError("Committor basin centers must match cvs_to_label dimensions.")
-        if not np.isscalar(basin_size) and len(basin_size) != len(cvs_to_label):
-            raise ValueError("committor_labels.basin_size has the wrong dimension.")
+        basin_size_B = lab_cfg.get("basin_size_B")
+        for key, size in (("basin_size", basin_size), ("basin_size_B", basin_size_B)):
+            if size is not None and not np.isscalar(size) and len(size) != len(cvs_to_label):
+                raise ValueError(f"committor_labels.{key} has the wrong dimension.")
         k_pref = float(lab_cfg.get("k_prefactor", 1.0))
         angle_unit = str(lab_cfg.get("angle_unit", "degree")).lower()
-        determine_AB = determine_AB_functor(basin_A, basin_B, basin_size)
+        determine_AB = determine_AB_functor(basin_A, basin_B, basin_size, basin_size_B)
 
 
     if isinstance(cv_cols, str):
@@ -1092,9 +1252,16 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
     top_for_sel = quiet_md_load_topology(top_path)
 
     zmat_atom_order: Optional[List[int]] = None
+    zmat_scheme = zmatrix_scheme_name(internal_cfg.get("scheme"))
     if feat_mode in ("internal_zmat", "internal_zmat_cached"):
         zmat_atom_order = resolve_zmat_atoms(top_for_sel, internal_cfg)
         print(f"[INFO] internal_zmat atoms (N={len(zmat_atom_order)}): {zmat_atom_order}")
+        print(f"[INFO] {zmatrix_banner(zmat_scheme)}")
+    # Standardize features for the cluster partition (default: on, except for the legacy scheme).
+    standardize = rw.get("standardize_features")
+    if standardize is None:
+        standardize = zmat_scheme == "sequential" or feat_mode == "distances"
+    standardize = bool(standardize)
 
     # Check the diffusion export before the expensive featurization step.
     diffusion_cfg = output_cfg.get("diffusion", {})
@@ -1135,8 +1302,18 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
         lag=lag,
     )
 
+    if standardize:
+        pairs_sc = (sincos_column_pairs(len(zmat_atom_order), zmat_scheme)
+                    if feat_mode in ("internal_zmat", "internal_zmat_cached") else [])
+        X_cluster = standardize_for_clustering(X_all, pairs_sc)
+        print(f"[INFO] RiteWeight clustering on standardized features "
+              f"({X_all.shape[1]} columns, {len(pairs_sc)} sin/cos pairs scaled jointly)")
+    else:
+        X_cluster = X_all
+        print("[INFO] RiteWeight clustering on raw feature values (standardize_features: false)")
+
     res = riteweight(
-        X_all, seg_start, seg_end,
+        X_cluster, seg_start, seg_end,
         n_clusters=n_clusters, n_iter=n_iter,
         tol=tol, tol_window=tol_window,
         avg_last=avg_last, seed=seed
@@ -1226,7 +1403,7 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
                 "topology": os.path.abspath(top_path),
                 "stride": stride,
                 "lag": lag,
-                "feature_schema": FEATURE_SCHEMA,
+                "feature_schema": feature_schema(internal_cfg.get("scheme")),
                 "feature_mode": feat_mode,
                 "feature_dimension": int(X_all.shape[1]),
                 "feature_atomselect": internal_cfg.get("atomselect"),
@@ -1259,10 +1436,11 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
                 or diffusion_cfg.get("atomselect")
                 or "all"
             ),
+            reference_path=diffusion_cfg.get("reference_path"),
+            reference_topology_path=diffusion_cfg.get("reference_topology"),
             dcd_path=diffusion_dcd_path,
             topology_path=diffusion_topology_path,
             chunk_size=int(diffusion_cfg.get("chunk_size", 1000)),
-            reference_topology_path=diffusion_cfg.get("reference_topology"),
         )
 
     # convergence

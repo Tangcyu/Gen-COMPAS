@@ -51,8 +51,6 @@ REQUIRED_FIELDS = {
     "Workflow.initial_diffusion_data.topology_path": "matching initial topology",
     "Occupancy.topology_file": "reference topology containing hydrogen atoms",
     "Occupancy.pdb_file": "matching reference PDB containing hydrogen atoms",
-    "NAMD.namd_path": "NAMD executable or command",
-    "NAMD.template_path": "NAMD template directory",
     "RiteWeight.io.topology": "RiteWeight topology",
 }
 
@@ -62,6 +60,7 @@ FILE_FIELDS = {
     "Generative.data.dcd_path",
     "Generative.data.topology_path",
     "Generative.init_checkpoint_path",
+    "Generative.coordinate_contract.source",
     "Generative.inference.checkpoint",
     "VCN.topfile",
     "VCN.gendcdfile",
@@ -71,7 +70,11 @@ FILE_FIELDS = {
     "Occupancy.topology_file",
     "Occupancy.pdb_file",
     "NAMD.namd_path",
+    "OpenMM.native.topology",
+    "OpenMM.native.system_xml",
+    "OpenMM.native.colvars_file",
     "RiteWeight.io.topology",
+    "RiteWeight.outputs.diffusion.reference_path",
     "FEL_estimate.input",
 }
 
@@ -87,14 +90,47 @@ DIRECTORY_FIELDS = {
     "NAMD.template_path",
     "NAMD.output_dir",
     "NAMD.targets.path",
+    "OpenMM.template_path",
+    "OpenMM.output_dir",
+    "OpenMM.targets.path",
     "RiteWeight.io.out",
     "FEL_estimate.output_dir",
 }
 
 ENUM_FIELDS = {
+    "Workflow.md_engine": ("namd", "openmm"),
+    "Generative.variant": ("original", "enhanced"),
     "Generative.diffusion.beta_schedule": ("cosine", "linear"),
+    "Generative.enhanced.prediction_type": ("v", "x0", "x0_skip", "eps"),
+    "Generative.enhanced.sampler": ("ddim", "ddpm", "heun"),
+    "Generative.enhanced.noise_schedule_mode": ("annealed", "constant"),
     "NAMD.existing_job_policy": ("error", "skip"),
     "NAMD.execution.device": ("cpu", "gpu"),
+    "OpenMM.input_mode": ("namd_templates", "native"),
+    "OpenMM.template_copy_mode": ("symlink_subdirs", "copy"),
+    "OpenMM.tmd_force_constant_mode": ("per_atom", "total"),
+    "OpenMM.existing_job_policy": ("error", "skip"),
+    "OpenMM.platform.name": ("CUDA", "OpenCL", "CPU", "Reference"),
+    "OpenMM.platform.precision": ("single", "mixed", "double"),
+    "OpenMM.simulation.barostat_type": (
+        "auto",
+        "isotropic",
+        "membrane",
+        "membrane_constant_area",
+        "anisotropic",
+        "none",
+    ),
+    "OpenMM.simulation.nonbonded_method": (
+        "auto",
+        "PME",
+        "Ewald",
+        "CutoffPeriodic",
+        "CutoffNonPeriodic",
+        "NoCutoff",
+    ),
+    "OpenMM.simulation.constraints": ("auto", "HBonds", "AllBonds", "HAngles", "None"),
+    "OpenMM.native.system_type": ("forcefield", "xml", "charmm", "amber"),
+    "OpenMM.execution.device": ("cpu", "gpu"),
     "RiteWeight.features.mode": (
         "internal_zmat",
         "internal_zmat_cached",
@@ -105,6 +141,10 @@ ENUM_FIELDS = {
 }
 
 FIELD_HELP = {
+    "Workflow.md_engine": "MD sampling backend: 'namd' or 'openmm' (with NVIDIA cuPotential).",
+    "Generative.variant": "Hidden; default 'enhanced' (model_v2 + diffusion_v2). Set 'original' only to use the legacy paper SchNet+Attention model.",
+    "Generative.enhanced.sampler": "Sampling integrator for enhanced variant: 'ddim' (fast), 'ddpm', or 'heun'.",
+    "Generative.enhanced.noise_schedule_mode": "'annealed' explores at high/mid noise then refines bonds cleanly; 'constant' injects noise to t=1.",
     "Workflow.initial_diffusion_data.dcd_path": "Required input for iteration 0.",
     "Workflow.initial_diffusion_data.topology_path": "Must match the initial DCD.",
     "Workflow.iteration_noise_scales": "YAML mapping, e.g. {0: 10.0, 1: 2.0}.",
@@ -126,6 +166,12 @@ FIELD_HELP = {
     "NAMD.protocols": "YAML list of A/B (or other) protocol definitions.",
     "NAMD.execution.cpu.command": "YAML command list with workflow placeholders.",
     "NAMD.execution.gpu.command": "YAML command list with workflow placeholders.",
+    "OpenMM.input_mode": "'namd_templates' reuses NAMD_inputs directly; 'native' uses OpenMM XML/CHARMM/AMBER inputs.",
+    "OpenMM.template_path": "Directory containing NAMD_inputs or native OpenMM input assets.",
+    "OpenMM.cupotential.enabled": "Use NVIDIA cuPotential (nv-openmm-plugin) on CUDA GPUs when compatible.",
+    "OpenMM.cupotential.fold_charmm_lj": "Move CHARMM standard LJ into NonbondedForce + sparse NBFIX for ~2x faster cuPotential.",
+    "OpenMM.simulation.hydrogen_mass_amu": "Optional HMR mass (e.g. 3.0 or 4.0 amu) for 4 fs timesteps.",
+    "OpenMM.protocols": "YAML list of A/B (or other) starting-state protocol definitions.",
     "RiteWeight.committor_labels.basin_A": "Coordinates defining state A.",
     "RiteWeight.committor_labels.basin_B": "Coordinates defining state B.",
     "FEL_estimate.landscape_F_max": (
@@ -302,20 +348,65 @@ def validate_workflow_config(config: Mapping[str, Any]) -> list[str]:
     if not isinstance(diffusion_epochs, Mapping):
         errors.append("Workflow.iteration_diffusion_epochs must be a YAML mapping.")
 
-    device = _get_path(config, "NAMD.execution.device", "cpu")
-    if device not in {"cpu", "gpu"}:
-        errors.append("NAMD.execution.device must be 'cpu' or 'gpu'.")
-    protocols = _get_path(config, "NAMD.protocols", [])
-    if not isinstance(protocols, list) or not protocols:
-        errors.append("NAMD.protocols must contain at least one protocol.")
+    gen_variant = str(_get_path(config, "Generative.variant", "enhanced") or "enhanced").strip().lower()
+    if gen_variant not in {"original", "enhanced"}:
+        errors.append("Generative.variant must be 'original' or 'enhanced'.")
+
+    md_engine = str(_get_path(config, "Workflow.md_engine", "namd") or "namd").strip().lower()
+    if md_engine not in {"namd", "openmm"}:
+        errors.append("Workflow.md_engine must be 'namd' or 'openmm'.")
+    elif md_engine == "namd":
+        if _looks_unset(_get_path(config, "NAMD.namd_path", None)):
+            errors.append("NAMD.namd_path: provide the NAMD executable or command.")
+        if _looks_unset(_get_path(config, "NAMD.template_path", None)):
+            errors.append("NAMD.template_path: provide the NAMD template directory.")
+        device = _get_path(config, "NAMD.execution.device", "cpu")
+        if device not in {"cpu", "gpu"}:
+            errors.append("NAMD.execution.device must be 'cpu' or 'gpu'.")
+        protocols = _get_path(config, "NAMD.protocols", [])
+        if not isinstance(protocols, list) or not protocols:
+            errors.append("NAMD.protocols must contain at least one protocol.")
+        else:
+            for index, protocol in enumerate(protocols):
+                if not isinstance(protocol, Mapping):
+                    errors.append(f"NAMD.protocols[{index}] must be a YAML mapping.")
+                    continue
+                for key in ("name", "tmd_template", "unbiased_template"):
+                    if _looks_unset(protocol.get(key)):
+                        errors.append(f"NAMD.protocols[{index}].{key} is required.")
     else:
-        for index, protocol in enumerate(protocols):
-            if not isinstance(protocol, Mapping):
-                errors.append(f"NAMD.protocols[{index}] must be a YAML mapping.")
-                continue
-            for key in ("name", "tmd_template", "unbiased_template"):
-                if _looks_unset(protocol.get(key)):
-                    errors.append(f"NAMD.protocols[{index}].{key} is required.")
+        input_mode = str(
+            _get_path(config, "OpenMM.input_mode", "namd_templates")
+        ).strip().lower()
+        if input_mode not in {"namd_templates", "native"}:
+            errors.append("OpenMM.input_mode must be 'namd_templates' or 'native'.")
+        elif input_mode == "namd_templates":
+            if _looks_unset(_get_path(config, "OpenMM.template_path", None)):
+                errors.append(
+                    "OpenMM.template_path: provide the template directory for namd_templates mode."
+                )
+        else:
+            if _looks_unset(_get_path(config, "OpenMM.native.topology", None)):
+                errors.append(
+                    "OpenMM.native.topology: provide a topology file for native OpenMM mode."
+                )
+        device = _get_path(config, "OpenMM.execution.device", "gpu")
+        if device not in {"cpu", "gpu"}:
+            errors.append("OpenMM.execution.device must be 'cpu' or 'gpu'.")
+        protocols = _get_path(config, "OpenMM.protocols", [])
+        if not isinstance(protocols, list) or not protocols:
+            errors.append("OpenMM.protocols must contain at least one protocol.")
+        else:
+            for index, protocol in enumerate(protocols):
+                if not isinstance(protocol, Mapping):
+                    errors.append(f"OpenMM.protocols[{index}] must be a YAML mapping.")
+                    continue
+                if _looks_unset(protocol.get("name")):
+                    errors.append(f"OpenMM.protocols[{index}].name is required.")
+                if input_mode == "namd_templates":
+                    for key in ("tmd_template", "unbiased_template"):
+                        if _looks_unset(protocol.get(key)):
+                            errors.append(f"OpenMM.protocols[{index}].{key} is required.")
 
     labels = _get_path(config, "RiteWeight.committor_labels", {})
     if isinstance(labels, Mapping) and labels.get("enabled", True):

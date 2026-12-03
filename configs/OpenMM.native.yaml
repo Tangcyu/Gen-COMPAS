@@ -1,0 +1,10 @@
+# Defaults for OpenMM.native; override under OpenMM.native in your run YAML.
+system_type: forcefield
+topology: null
+system_xml: null
+forcefield_files:
+- amber14-all.xml
+- amber14/tip3p.xml
+charmm_parameters: []
+colvars_file: null
+cvs: []

@@ -1,10 +1,10 @@
 import os
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.spatial.distance import pdist
 from sklearn.decomposition import PCA
 from MDAnalysis import Universe
 from MDAnalysis.coordinates.DCD import DCDWriter
+from MDAnalysis.lib.distances import calc_bonds, calc_angles, calc_dihedrals
 from tqdm import tqdm
 import pandas as pd
 import yaml
@@ -18,15 +18,64 @@ kB = 0.0019872041
 # === Helper Functions ===
 # =========================================================
 
-def compute_descriptor_from_distances(distances, method="pca", ndim=2):
-    """Compute low-dimensional descriptors from pairwise distances."""
+def compute_descriptor_from_features(features, method="pca", ndim=2):
+    """Compute low-dimensional descriptors from generic high-dim features."""
     if method == "mean":
-        return np.mean(distances, axis=1, keepdims=True)
+        return np.mean(features, axis=1, keepdims=True)
     elif method == "pca":
         pca = PCA(n_components=ndim)
-        return pca.fit_transform(distances)
+        return pca.fit_transform(features)
     else:
         raise ValueError(f"Unknown descriptor method '{method}'.")
+
+
+def build_min_zmatrix_indices(n_atoms: int):
+    """
+    Build a minimal Z-matrix-like internal coordinate definition (3N-6).
+    Uses a simple sequential topology:
+      bonds:    (i, i-1)
+      angles:   (i, i-1, i-2)
+      dihedral: (i, i-1, i-2, i-3)
+    """
+    if n_atoms < 4:
+        raise ValueError("Need at least 4 atoms to form a minimal (3N-6) internal coordinate set.")
+
+    bonds = np.array([[i, i - 1] for i in range(1, n_atoms)], dtype=np.int32)          # (N-1, 2)
+    angles = np.array([[i, i - 1, i - 2] for i in range(2, n_atoms)], dtype=np.int32)  # (N-2, 3)
+    diheds = np.array([[i, i - 1, i - 2, i - 3] for i in range(3, n_atoms)], dtype=np.int32)  # (N-3, 4)
+    return bonds, angles, diheds
+
+
+def internal_coords_min_zmatrix(positions: np.ndarray, bonds, angles, diheds):
+    """
+    Compute the (3N-6) internal coordinates for one frame:
+      - bond lengths (Å)
+      - angles (radians)
+      - dihedrals (radians, in [-pi, pi])
+    """
+    # Bonds
+    b = calc_bonds(
+        positions[bonds[:, 0]],
+        positions[bonds[:, 1]],
+    )
+
+    # Angles
+    a = calc_angles(
+        positions[angles[:, 0]],
+        positions[angles[:, 1]],
+        positions[angles[:, 2]],
+    )
+
+    # Dihedrals
+    d = calc_dihedrals(
+        positions[diheds[:, 0]],
+        positions[diheds[:, 1]],
+        positions[diheds[:, 2]],
+        positions[diheds[:, 3]],
+    )
+
+    # Concatenate to a single feature vector (3N-6)
+    return np.concatenate([b, a, d], axis=0)
 
 
 def read_colvars(colvars_path, index_mismatch=True, skip_rows=1):
@@ -143,15 +192,20 @@ def run_reweighting(config):
         sel_weights = u.select_atoms(selection_weights)
         sel_output = u.select_atoms(selection_output)
 
-        descriptors = []
+        # ---- NEW: build minimal Z-matrix indices once per trajectory ----
+        n_atoms = sel_weights.n_atoms
+        bonds, angles, diheds = build_min_zmatrix_indices(n_atoms)
+
+        # ---- NEW: compute (3N-6) internal-coordinate features per frame ----
+        features = []
         for ts in u.trajectory[::every]:
-            d = pdist(sel_weights.positions)
-            descriptors.append(d)
-        descriptors = np.array(descriptors)
+            z = internal_coords_min_zmatrix(sel_weights.positions, bonds, angles, diheds)
+            features.append(z.astype(np.float32))  # float32 helps memory
+        features = np.asarray(features, dtype=np.float32)
 
         all_universes.append(sel_output.universe)
 
-        desc_proj = compute_descriptor_from_distances(descriptors, method, ndim)
+        desc_proj = compute_descriptor_from_features(features, method, ndim)
         all_descriptors.append(desc_proj)
 
         headers, colvars_data = read_colvars(colvars_path, index_mismatch)
@@ -194,8 +248,8 @@ def run_reweighting(config):
         ix = np.digitize(x, xbins) - 1
         iy = np.digitize(y, ybins) - 1
         if 0 <= ix < deltaF.shape[0] and 0 <= iy < deltaF.shape[1]:
-            df = deltaF[ix, iy]
-            weight = np.exp(-beta * df) if np.isfinite(df) else 0.0
+            df_ = deltaF[ix, iy]
+            weight = np.exp(-beta * df_) if np.isfinite(df_) else 0.0
         else:
             weight = 0.0
         weights.append(weight)
@@ -212,6 +266,7 @@ def run_reweighting(config):
         for cv in cvs0:
             df[f"s{cv}"] = np.sin(df[cv] * np.pi / 180.0)
             df[f"c{cv}"] = np.cos(df[cv] * np.pi / 180.0)
+
     positions = df[cvs0].to_numpy()
     df["state"] = np.apply_along_axis(determine_AB, 1, positions)
     df["label"] = df["state"].map({"A": 0, "B": 1, "M": -1})

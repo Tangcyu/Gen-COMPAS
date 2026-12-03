@@ -26,7 +26,7 @@ from vcn.zmatrix import (
     get_minimal_internal_coordinates,
 )
 from tools.tensor_table import load_tensor_table
-from common.feature_contract import validate_riteweight_vcn_featurization
+from common.feature_contract import validate_riteweight_vcn_featurization, zmatrix_banner
 from utils.mdtraj_io import load as quiet_md_load
 
 # =========================================================
@@ -135,7 +135,7 @@ def load_dcd_trajectories(path0, dcdfile, topfile, stride):
     return dcdtraj
 
 
-def convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, pair_distance):
+def convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, pair_distance, scheme=None):
     """Convert DCD trajectory to internal (Z-matrix) coordinates."""
     if atomselect is not None:
         atomindex = dcdtraj.topology.select(atomselect) + 1
@@ -149,7 +149,8 @@ def convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, 
     elif pair_distance:
         labels, values = get_pair_distances(dcdtraj, atomindex)
     else:
-        labels, values = get_minimal_internal_coordinates(dcdtraj, atomindex)
+        print(zmatrix_banner(scheme))
+        labels, values = get_minimal_internal_coordinates(dcdtraj, atomindex, scheme=scheme)
 
     z_data = pd.DataFrame({label: value for label, value in zip(labels, values.T)})
     print("DCD trajectory converted to Z-matrix.")
@@ -212,7 +213,8 @@ def train_committor_model(config, riteweight_config=None):
 
     if use_z_matrix:
         dcdtraj = load_dcd_trajectories(path0, dcdfile, topfile, stride)
-        z_data, labels = convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, pair_distance)
+        z_data, labels = convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, pair_distance,
+                                            scheme=config.get("zmatrix_scheme"))
         if len(traj) != len(z_data):
             raise ValueError(
                 "VCN table/DCD frame mismatch after stride: "

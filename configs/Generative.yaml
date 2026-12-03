@@ -1,0 +1,9 @@
+# Top-level defaults for Generative; override under Generative in your run YAML.
+# Nested defaults: Generative.data.yaml, Generative.coordinate_contract.yaml, Generative.model.yaml, Generative.diffusion.yaml, Generative.training.yaml, Generative.inference.yaml, Generative.autonoise.yaml, Generative.enhanced.yaml
+# Diffusion implementation: the enhanced diffusion (model_v2 + diffusion_v2, settings in
+# Generative.enhanced.yaml) is the default and is not listed here. Add `variant: original`
+# under Generative in a run YAML only to use the legacy published model.
+save_dir: null
+device: cuda:0
+random_seed: 42
+init_checkpoint_path: null

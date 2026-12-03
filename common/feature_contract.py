@@ -4,8 +4,24 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from vcn.zmatrix import FEATURE_SCHEMAS, zmatrix_scheme_name
 
-FEATURE_SCHEMA = "riteweight.fixed_anchor_internal_nm_radian.v1"
+
+def feature_schema(scheme=None) -> str:
+    """Feature-schema tag for a Z-matrix scheme (default: sequential, sin/cos dihedrals)."""
+    return FEATURE_SCHEMAS[zmatrix_scheme_name(scheme)]
+
+
+FEATURE_SCHEMA = feature_schema()
+
+
+def zmatrix_banner(scheme=None) -> str:
+    name = zmatrix_scheme_name(scheme)
+    if name == "sequential":
+        return ("Internal coordinates: sequential chain Z-matrix, dihedrals as sin/cos "
+                f"(no +-pi wrap, no fixed-anchor singularity) [{feature_schema(name)}]")
+    return ("Internal coordinates: LEGACY fixed-anchor Z-matrix with raw dihedrals "
+            f"(+-pi wraps and anchor-collinearity flips) [{feature_schema(name)}]")
 
 
 def validate_riteweight_vcn_featurization(
@@ -47,6 +63,13 @@ def validate_riteweight_vcn_featurization(
     if internal.get("max_atoms") is not None:
         problems.append(
             "RiteWeight.features.internal_zmat.max_atoms must be null for VCN consistency"
+        )
+    rw_scheme = zmatrix_scheme_name(internal.get("scheme"))
+    vcn_scheme = zmatrix_scheme_name(vcn_config.get("zmatrix_scheme"))
+    if rw_scheme != vcn_scheme:
+        problems.append(
+            f"RiteWeight.features.internal_zmat.scheme ({rw_scheme}) must match "
+            f"VCN.zmatrix_scheme ({vcn_scheme})"
         )
     if internal.get("order", "index") != "index":
         problems.append("RiteWeight internal atom order must be index")

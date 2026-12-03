@@ -9,8 +9,8 @@ from vcn.zmatrix import (
     get_minimal_internal_coordinates,
     get_pair_distances,
 )
-from common.feature_contract import validate_riteweight_vcn_featurization
-from common.target_selection import committor_slice_bounds, select_slice_targets
+from common.feature_contract import validate_riteweight_vcn_featurization, zmatrix_banner
+from common.target_selection import cluster_slice_targets, committor_slice_bounds, select_slice_targets
 from utils.mdtraj_io import load as quiet_md_load
 
 
@@ -63,14 +63,15 @@ def load_dcd_data(path0, dcdfile, topfile, atomselect):
     return traj, atomindex
 
 
-def convert_to_zmatrix(traj, atomindex, use_all=False, pair_distance=False):
+def convert_to_zmatrix(traj, atomindex, use_all=False, pair_distance=False, scheme=None):
     """Convert Cartesian trajectory to internal coordinates."""
     if use_all:
         labels, values = get_internal_coordinates(traj, atomindex)
     elif pair_distance:
         labels, values = get_pair_distances(traj, atomindex)
     else:
-        labels, values = get_minimal_internal_coordinates(traj, atomindex)
+        print(zmatrix_banner(scheme))
+        labels, values = get_minimal_internal_coordinates(traj, atomindex, scheme=scheme)
 
     print(f"Converted trajectory to Z-matrix with {len(labels)} variables.")
     return pd.DataFrame(values, columns=labels), labels
@@ -152,7 +153,8 @@ def run_committor_slice(config, riteweight_config=None):
         dcdtraj, _ = load_dcd_data(path0, dcdfile, topfile, None)
     else:
         raise ValueError("Either atomselect or atomindex must be provided.")  
-    traj, labels = convert_to_zmatrix(dcdtraj, atomindex, use_all, pair_distance)
+    traj, labels = convert_to_zmatrix(dcdtraj, atomindex, use_all, pair_distance,
+                                      scheme=config.get("zmatrix_scheme"))
 
     cvs0 = labels if use_z_matrix else cvs_to_plot
     model = torch.jit.load(model_fn, map_location=device).to(device)
@@ -180,14 +182,38 @@ def run_committor_slice(config, riteweight_config=None):
         os.path.join(out_dir, "committor_candidates.csv"), index=False
     )
 
-    # Stage 2: retain the first 20 (or configured count) candidates in trajectory
-    # order. n_targets is only a count limit and does not perform clustering.
-    selected_indices = select_slice_targets(
-        candidate_indices,
-        n_targets,
-        require_n_targets=require_n_targets,
-        q_bounds=q_bounds,
-    )
+    # Stage 2: either cluster the window candidates (centroid + optional farthest
+    # member per cluster) or retain the first n_targets in trajectory order.
+    slice_clustering = config.get("slice_clustering") or {}
+    if slice_clustering.get("enabled", False):
+        sel = dcdtraj.topology.select(slice_clustering.get("atom_selection", "name CA"))
+        if len(sel) < 2:
+            raise ValueError("VCN.slice_clustering.atom_selection must contain at least two atoms.")
+        pairs = np.array([(i, j) for i in range(len(sel)) for j in range(i + 1, len(sel))])
+        xyz = dcdtraj.xyz[candidate_indices][:, sel] * 10.0   # nm -> A, like tools.clustering
+        features = np.linalg.norm(xyz[:, pairs[:, 0]] - xyz[:, pairs[:, 1]], axis=-1)
+        selected_indices = cluster_slice_targets(
+            candidate_indices,
+            features,
+            n_clusters=int(slice_clustering.get("n_clusters", 10)),
+            n_per_cluster=int(slice_clustering.get("n_per_cluster", 1)),
+            select_farthest=bool(slice_clustering.get("select_farthest", True)),
+            random_seed=int(slice_clustering.get("random_seed", 0)),
+            require_n_targets=require_n_targets,
+        )
+        print(
+            f"Clustered {len(candidate_indices)} committor-window candidates into "
+            f"{min(int(slice_clustering.get('n_clusters', 10)), len(candidate_indices))} clusters -> "
+            f"{len(selected_indices)} targets "
+            "(n_targets is ignored when slice_clustering is enabled)."
+        )
+    else:
+        selected_indices = select_slice_targets(
+            candidate_indices,
+            n_targets,
+            require_n_targets=require_n_targets,
+            q_bounds=q_bounds,
+        )
 
     sliced_points = traj.iloc[selected_indices].copy()
     sliced_points.to_csv(os.path.join(out_dir, "sliced.csv"), index=False)

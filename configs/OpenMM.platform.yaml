@@ -1,0 +1,4 @@
+# Defaults for OpenMM.platform; override under OpenMM.platform in your run YAML.
+name: CUDA
+precision: mixed
+deterministic_forces: false

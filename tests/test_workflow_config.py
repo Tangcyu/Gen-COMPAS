@@ -55,6 +55,14 @@ def test_later_iteration_uses_previous_cumulative_data(tmp_path):
     assert config["Generative"]["init_checkpoint_path"].endswith(
         "1st.Iteration/models/diffusion/best_model.pt"
     )
+    assert config["Generative"]["coordinate_contract"]["source"].endswith(
+        "1st.Iteration/models/diffusion/coordinate_contract.pt"
+    )
+    assert config["RiteWeight"]["outputs"]["diffusion"][
+        "reference_path"
+    ].endswith(
+        "2nd.Iteration/models/diffusion/canonical_reference.pdb"
+    )
 
 
 def test_diffusion_export_must_match_the_current_training_topology(tmp_path):
@@ -337,3 +345,50 @@ def test_packaged_runner_is_discoverable_from_an_unrelated_cwd(tmp_path):
     )
     assert completed.returncode == 0, completed.stderr
     assert "Internal isolated-stage runner" in completed.stdout
+
+
+def test_openmm_md_engine_resolves_steps_and_riteweight_folders(tmp_path):
+    base = minimal_config(tmp_path)
+    base["Workflow"]["md_engine"] = "openmm"
+
+    cfg0 = resolve_iteration_config(base, 0)
+    assert iteration_steps(cfg0, 0) == [
+        "train_diffusion",
+        "sample_diffusion",
+        "clustering",
+        "occupancy",
+        "openmm",
+        "riteweight",
+        "fel_estimate",
+    ]
+    assert cfg0["OpenMM"]["output_dir"].endswith("0th.Iteration/openmm")
+    assert cfg0["OpenMM"]["targets"]["path"].endswith("0th.Iteration/targets")
+    assert cfg0["RiteWeight"]["folders"] == [
+        str(tmp_path / "iterations" / "0th.Iteration" / "openmm")
+    ]
+
+    cfg2 = resolve_iteration_config(base, 2)
+    assert "openmm" in iteration_steps(cfg2, 2)
+    assert "namd" not in iteration_steps(cfg2, 2)
+    assert cfg2["RiteWeight"]["folders"][-1].endswith("2nd.Iteration/openmm")
+
+
+def test_openmm_md_engine_initial_unbiased_uses_initial_openmm_folder(tmp_path):
+    base = minimal_config(tmp_path)
+    base["Workflow"]["md_engine"] = "openmm"
+    base["Workflow"]["run_initial_unbiased"] = True
+
+    cfg0 = resolve_iteration_config(base, 0)
+    assert iteration_steps(cfg0, 0)[0] == "initial_unbiased"
+    assert cfg0["RiteWeight"]["folders"][0].endswith("0th.Iteration/initial_openmm")
+    assert cfg0["Workflow"]["runtime"]["initial_openmm"]["phases"] == {
+        "tmd": False,
+        "unbiased": True,
+    }
+
+
+def test_invalid_md_engine_is_rejected(tmp_path):
+    base = minimal_config(tmp_path)
+    base["Workflow"]["md_engine"] = "gromacs"
+    with pytest.raises(ValueError, match="Workflow.md_engine"):
+        resolve_iteration_config(base, 0)

@@ -29,6 +29,8 @@ dependencies = [
 
 [project.optional-dependencies]
 gui-build = ["pyinstaller>=6"]
+openmm = ["openmm>=8.4"]
+cupotential = ["nv-openmm-plugin>=0.3.5"]
 
 [project.urls]
 Homepage = "https://github.com/Tangcyu/Gen-COMPAS"
@@ -44,8 +46,9 @@ py-modules = ["workflow"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["common", "common.*", "figures", "helper", "tools", "tools.*", "utils", "utils.*", "vcn", "vcn.*"]
+include = ["common", "common.*", "configs", "figures", "helper", "tools", "tools.*", "utils", "utils.*", "vcn", "vcn.*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.yaml"]
+"configs" = ["*.yaml", "README.md"]
 "figures" = ["scheme.png"]

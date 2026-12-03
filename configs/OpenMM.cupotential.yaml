@@ -1,0 +1,6 @@
+# Defaults for OpenMM.cupotential; override under OpenMM.cupotential in your run YAML.
+enabled: true
+fallback_to_stock: true
+fold_charmm_lj: true
+com_frequency: 100
+box_safety_factor: null

@@ -9,6 +9,7 @@
 # Workflow — defaults: configs/Workflow.initial_diffusion_data.yaml, configs/Workflow.yaml
 Workflow:
   root_dir: ./Iterations
+  md_engine: namd
   initial_data_folders: []
   run_initial_unbiased: false
   run_fel: true
@@ -20,7 +21,7 @@ Workflow:
     dcd_path: /PATH/TO/INITIAL/UNBIASED.dcd
     topology_path: /PATH/TO/INITIAL/TOPOLOGY.psf
 
-# Generative — defaults: configs/Generative.autonoise.yaml, configs/Generative.coordinate_contract.yaml, configs/Generative.data.yaml, configs/Generative.diffusion.yaml, configs/Generative.inference.yaml, configs/Generative.model.yaml, configs/Generative.training.yaml, configs/Generative.yaml
+# Generative — defaults: configs/Generative.autonoise.yaml, configs/Generative.coordinate_contract.yaml, configs/Generative.enhanced.yaml, configs/Generative.data.yaml, configs/Generative.diffusion.yaml, configs/Generative.inference.yaml, configs/Generative.model.yaml, configs/Generative.training.yaml, configs/Generative.yaml
 Generative:
   save_dir: PATH/TO/YOUR/MODEL/SAVING
   device: cuda:0
@@ -32,8 +33,12 @@ Generative:
     seed: 42
     save_dcd: true
     reference:
-      state_a: /PATH/TO/STATE_A.dcd
-      state_b: /PATH/TO/STATE_B.dcd
+      states:
+        A: /PATH/TO/STATE_A.dcd
+        B: /PATH/TO/STATE_B.dcd
+        C: /PATH/TO/STATE_C.dcd
+      state_a: null
+      state_b: null
       frames_per_state: 64
       atomselect: name CA
       max_feature_atoms: 64
@@ -41,6 +46,7 @@ Generative:
       bounds:
       - 0.5
       - 5.0
+      initial_scales: null
       pilot_samples: 32
       refine_rounds: 3
       verify_top_k: 3
@@ -49,7 +55,10 @@ Generative:
       max_batch_size: 32
       min_valid_fraction: 0.8
       min_basin_samples: 8
+      min_state_fraction: 0.2
       recommendations: 2
+      min_pair_samples: 3
+      require_connected_coverage: true
     geometry:
       mode: diagnostic
       bond_median_range_nm:
@@ -91,6 +100,7 @@ Generative:
     num_samples: 1000
     sample_batch: 100
     noise_scale: 1.5
+    num_gpus: 1
   model:
     node_feature_dim: 64
     time_embedding_dim: 128
@@ -109,6 +119,42 @@ Generative:
     grad_clip: 1.0
     num_workers: 16
     save_interval: 50
+    distributed:
+      enabled: false
+      nproc_per_node: null
+      cache_dir: null
+  enhanced:
+    prediction_type: v
+    zero_terminal_snr: true
+    min_snr_gamma: 5.0
+    bond_loss_weight: 2.0
+    local_dist_loss_weight: 1.0
+    clash_loss_weight: 0.5
+    ema_decay: 0.995
+    val_ratio: 0.05
+    se3_equivariant: false
+    rotation_augmentation: false
+    se3_long_range: false
+    use_bf16: true
+    use_grad_checkpoint: false
+    num_egnn_layers: null
+    num_rbf: 32
+    residue_ffn_mult: 2
+    dropout: 0.05
+    sampler: ddim
+    sampling_steps: 50
+    ddim_eta: 1.0
+    noise_schedule_mode: annealed
+    refine_fraction: 0.25
+    refine_noise_scale: 0.0
+    collective_sigma_res: 3.0
+    collective_explore_gain: 2.0
+    geometry_refinement: true
+    geometry_refinement_iters: 12
+    chirality_guidance: false
+    chirality_guidance_start: 0.4
+    chirality_guidance_strength: 1.0
+    chirality_guidance_final: false
 
 # VCN — defaults: configs/VCN.yaml
 VCN:
@@ -152,6 +198,13 @@ VCN:
   q_variance: 0.1
   n_targets: 20
   require_n_targets: true
+  slice_clustering:
+    enabled: false
+    n_clusters: 10
+    n_per_cluster: 1
+    select_farthest: true
+    atom_selection: name CA
+    random_seed: 0
   extra_label: null
 
 # Clustering — defaults: configs/Clustering.yaml
@@ -221,6 +274,109 @@ NAMD:
     recursive: false
     target_filename: output.pdb
 
+# OpenMM — defaults: configs/OpenMM.yaml, configs/OpenMM.*.yaml (used when Workflow.md_engine: openmm)
+OpenMM:
+  input_mode: namd_templates
+  template_path: /PATH/TO/NAMD_inputs
+  template_copy_mode: symlink_subdirs
+  output_dir: ./output_openmm
+  tmd_force_constant: 10000.0
+  tmd_force_constant_mode: per_atom
+  tmd_update_interval: 50
+  existing_job_policy: error
+  protocols:
+  - name: A
+    tmd_template: TMD.A.conf
+    unbiased_template: Unbiased.A.conf
+    initial_unbiased_template: Initial.A.conf
+    coordinates: null
+    state_xml: null
+    velocities: null
+    box_xsc: null
+    tmd_output_prefix: TMD.A
+    unbiased_output_prefix: Unbiased.A
+    initial_unbiased_output_prefix: Initial.A
+  - name: B
+    tmd_template: TMD.B.conf
+    unbiased_template: Unbiased.B.conf
+    initial_unbiased_template: Initial.B.conf
+    coordinates: null
+    state_xml: null
+    velocities: null
+    box_xsc: null
+    tmd_output_prefix: TMD.B
+    unbiased_output_prefix: Unbiased.B
+    initial_unbiased_output_prefix: Initial.B
+  cupotential:
+    enabled: true
+    fallback_to_stock: true
+    fold_charmm_lj: true
+    com_frequency: 100
+    box_safety_factor: null
+  execution:
+    device: gpu
+    parallel_jobs: 2
+    dry_run: false
+    cpu:
+      threads_per_job: 4
+    gpu:
+      devices:
+      - '0'
+      - '1'
+      threads_per_job: 1
+  native:
+    system_type: forcefield
+    topology: null
+    system_xml: null
+    forcefield_files:
+    - amber14-all.xml
+    - amber14/tip3p.xml
+    charmm_parameters: []
+    colvars_file: null
+    cvs: []
+  phases:
+    tmd: true
+    unbiased: true
+  platform:
+    name: CUDA
+    precision: mixed
+    deterministic_forces: false
+  simulation:
+    timestep_fs: null
+    hydrogen_mass_amu: null
+    temperature_K: null
+    friction_per_ps: null
+    pressure_bar: null
+    barostat_type: auto
+    barostat_frequency: 25
+    surface_tension_bar_nm: 0.0
+    nonbonded_method: auto
+    nonbonded_cutoff_nm: null
+    switch_distance_nm: null
+    ewald_error_tolerance: 0.0005
+    dispersion_correction: null
+    constraints: auto
+    rigid_water: true
+    tmd_steps: null
+    tmd_dcd_freq: null
+    tmd_final_rmsd_A: null
+    unbiased_steps: null
+    unbiased_dcd_freq: null
+    colvars_freq: null
+    minimize_before_tmd: false
+    reinitialize_velocities_for_unbiased: null
+    random_seed: null
+    report_interval: 5000
+    dcd_selection: null
+    dcd_selection_freq: null
+    dcd_selection_filename: null
+    dcd_selection_output_suffix: .noh.dcd
+  targets:
+    path: ./output_pdbs
+    pattern: '*.pdb'
+    recursive: false
+    target_filename: output.pdb
+
 # RiteWeight — defaults: configs/RiteWeight.colvars.yaml, configs/RiteWeight.committor_labels.yaml, configs/RiteWeight.features.yaml, configs/RiteWeight.io.yaml, configs/RiteWeight.outputs.yaml, configs/RiteWeight.pairing.yaml, configs/RiteWeight.pmf_output.yaml, configs/RiteWeight.riteweight.yaml, configs/RiteWeight.yaml
 RiteWeight:
   folders:
@@ -252,6 +408,7 @@ RiteWeight:
     basin_size:
     - 5.0
     - 5.0
+    basin_size_B: null
     k_prefactor: 1.0
     angle_unit: degree
   features:

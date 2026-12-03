@@ -1,6 +1,8 @@
 # Top-level defaults for Workflow; override under Workflow in your run YAML.
 # Nested defaults: Workflow.initial_diffusion_data.yaml
 root_dir: ./Iterations
+# MD engine for the sampling stage: namd (default) or openmm (OpenMM + optional NVIDIA cuPotential).
+md_engine: namd
 initial_data_folders: []
 run_initial_unbiased: false
 run_fel: true

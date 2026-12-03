@@ -11,7 +11,14 @@ import subprocess
 import sys
 from typing import Any, Mapping, Optional, Sequence
 
-from common.config import load_config, resolve_iteration_config, write_effective_config
+from common.config import (
+    generative_variant_banner,
+    generative_variant_name,
+    load_config,
+    md_engine_name,
+    resolve_iteration_config,
+    write_effective_config,
+)
 from common.runner import STEP_NAMES, run_step
 
 
@@ -46,6 +53,9 @@ class WorkflowPaused(RuntimeError):
 def iteration_steps(config: Mapping[str, Any], iteration: int) -> list[str]:
     """Return the ordered stages for bootstrap iteration 0 or iterations 1+."""
     steps = list(BOOTSTRAP_STEPS if iteration == 0 else ITERATIVE_STEPS)
+    engine = md_engine_name(config)
+    if engine == "openmm":
+        steps = ["openmm" if step == "namd" else step for step in steps]
     workflow = config["Workflow"]
     if not config["Generative"].get("autonoise", {}).get("enabled", False):
         steps.remove("autonoise_diffusion")
@@ -107,17 +117,35 @@ def _read_manifest(path: Path, iteration: int) -> dict:
     return manifest
 
 
-def _write_manifest(path: Path, manifest: Mapping[str, Any]) -> None:
-    """Atomically persist workflow state so an interruption cannot truncate it."""
+def _write_manifest(path: Path, manifest: dict, touched: Optional[Sequence[str]] = None) -> None:
+    """Atomically persist workflow state so an interruption cannot truncate it.
+
+    With ``touched``, only those step entries are merged into the manifest on
+    disk (under a lock), so independent steps of one iteration can run in
+    separate processes (e.g. ``--run_step train_diffusion`` and
+    ``--run_step train_committor``) without overwriting each other's status.
+    """
+    import fcntl
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    with path.with_name(f".{path.name}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if touched is not None and path.exists():
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            on_disk.setdefault("steps", {})
+            for step in touched:
+                on_disk["steps"][step] = manifest["steps"][step]
+            manifest["steps"] = on_disk["steps"]
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
 
 
 def _run_special_step(step: str, config: Mapping[str, Any]):
     runtime = config["Workflow"]["runtime"]
     if step == "initial_unbiased":
+        if md_engine_name(config) == "openmm":
+            from tools.openmm_md import run_openmm_workflow
+            return run_openmm_workflow(runtime["initial_openmm"])
         from tools.namd import run_namd_workflow
         return run_namd_workflow(runtime["initial_namd"])
     return run_step(step, config)
@@ -228,6 +256,8 @@ def run_iteration(
     if rerun_step is not None:
         print(f"[rerun_step] Forcing step to run again: {rerun_step}")
     if dry_run:
+        print(f"Resolved MD engine: {md_engine_name(config)}")
+        print(f"Resolved generative variant: {generative_variant_name(config)} -- {generative_variant_banner(config)}")
         print(f"Resolved iteration directory: {iteration_dir}")
         print(
             "Resolved sampling noise: "
@@ -287,6 +317,7 @@ def run_iteration(
 
         started = datetime.now(timezone.utc).isoformat()
         attempts = int(previous.get("attempts", 0)) + 1
+        touched = [step]
         if autonoise_enabled and step in ("train_diffusion", "autonoise_diffusion"):
             config["Workflow"]["runtime"].pop("autonoise_selection", None)
             config["Generative"]["inference"]["noise_scale"] = None
@@ -294,6 +325,7 @@ def run_iteration(
             for dependent in all_steps[first:]:
                 if dependent in manifest["steps"]:
                     manifest["steps"][dependent].update(status="pending", invalidated_by=step)
+                    touched.append(dependent)
             if step == "autonoise_diffusion":
                 # Preserve previous plots/DCDs and keep retries safe after an
                 # interrupted process, including uncommitted output directories.
@@ -304,7 +336,7 @@ def run_iteration(
             "started": started,
             "attempts": attempts,
         }
-        _write_manifest(manifest_path, manifest)
+        _write_manifest(manifest_path, manifest, touched)
         print(f"\n=== Iteration {iteration}: {step} ===")
         try:
             if autonoise_enabled and step == "sample_diffusion":
@@ -332,12 +364,12 @@ def run_iteration(
                 finished=datetime.now(timezone.utc).isoformat(),
                 error=f"{type(exc).__name__}: {exc}",
             )
-            _write_manifest(manifest_path, manifest)
+            _write_manifest(manifest_path, manifest, [step])
             raise
         manifest["steps"][step].update(
             status="completed", finished=datetime.now(timezone.utc).isoformat()
         )
-        _write_manifest(manifest_path, manifest)
+        _write_manifest(manifest_path, manifest, [step])
         if stepwise:
             _stepwise_pause(iteration, step, iteration_dir)
 

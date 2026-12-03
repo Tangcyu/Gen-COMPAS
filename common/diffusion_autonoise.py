@@ -8,7 +8,9 @@ Intermediate labels are geometric proposals, not committor or kinetic estimates.
 from __future__ import annotations
 
 from copy import deepcopy
-import logging
+import csv
+import json
+from itertools import combinations
 from pathlib import Path
 from typing import Mapping
 
@@ -21,13 +23,15 @@ from scipy.spatial.distance import pdist
 from scipy.special import ndtr
 
 from common.config import deep_merge
+from common.autonoise_reference import reference_states
 from configs import load_defaults
 from common.diffusion_sample import setup_device, setup_model_and_diffusion
 from utils.coordinate_contract import load_coordinate_contract, validate_topology
 from utils.diffusion import Diffusion
 from utils.mdtraj_io import filter_dcdplugin_messages, load_topology
+from utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 DEFAULT_AUTONOISE = load_defaults("Generative.autonoise")
 
@@ -40,6 +44,8 @@ def autonoise_config(config: Mapping) -> dict:
     if not isinstance(supplied, Mapping):
         raise ValueError("Generative.autonoise must be a mapping.")
     cfg = deep_merge(DEFAULT_AUTONOISE, supplied)
+    if cfg["enabled"]:
+        reference_states(cfg["reference"])
     if cfg["geometry"]["mode"] not in ("diagnostic", "strict"):
         raise ValueError("Generative.autonoise.geometry.mode must be diagnostic or strict.")
     for key in ("enabled", "save_dcd"):
@@ -48,12 +54,15 @@ def autonoise_config(config: Mapping) -> dict:
     for section, keys in {
         "reference": ("frames_per_state", "max_feature_atoms"),
         "search": ("pilot_samples", "verify_top_k", "verify_samples", "max_samples",
-                   "max_batch_size", "min_basin_samples", "recommendations"),
+                   "max_batch_size", "min_basin_samples", "recommendations", "min_pair_samples"),
     }.items():
         for key in keys:
             value = cfg[section][key]
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"Generative.autonoise.{section}.{key} must be a positive integer.")
+    fmin = cfg["search"].get("min_state_fraction")
+    if isinstance(fmin, bool) or not isinstance(fmin, (int, float)) or not 0 <= fmin <= .5:
+        raise ValueError("Generative.autonoise.search.min_state_fraction must be in [0, 0.5].")
     rounds = cfg["search"]["refine_rounds"]
     if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 0:
         raise ValueError("refine_rounds must be a nonnegative integer.")
@@ -63,6 +72,14 @@ def autonoise_config(config: Mapping) -> dict:
     if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 <= bounds[0] < bounds[1]:
         raise ValueError("Generative.autonoise.search.bounds must contain two increasing nonnegative values.")
     cfg["search"]["bounds"] = bounds.tolist()
+    initial = cfg["search"].get("initial_scales")
+    if initial is not None:
+        initial = np.asarray(initial, dtype=float)
+        if initial.ndim != 1 or len(initial) < 3 or not np.isfinite(initial).all() or len(set(initial)) != len(initial) or np.any(initial < bounds[0]) or np.any(initial > bounds[1]):
+            raise ValueError("initial_scales needs at least three unique finite scales inside bounds.")
+        cfg["search"]["initial_scales"] = sorted(initial.tolist())
+    if not isinstance(cfg["search"]["require_connected_coverage"], bool):
+        raise ValueError("search.require_connected_coverage must be boolean.")
     search, ref = cfg["search"], cfg["reference"]
     if ref["frames_per_state"] < 8 or ref["max_feature_atoms"] < 2:
         raise ValueError("Use at least 8 reference frames/state and 2 feature atoms.")
@@ -70,6 +87,11 @@ def autonoise_config(config: Mapping) -> dict:
         raise ValueError("verify_samples must be at least pilot_samples.")
     if search["max_samples"] < 3 * search["pilot_samples"]:
         raise ValueError("max_samples must cover the three initial pilot candidates.")
+    initial_count = len(initial) if initial is not None else 3
+    needed = ((initial_count + rounds) * search["pilot_samples"]
+              + search["verify_top_k"] * (search["verify_samples"] - search["pilot_samples"]))
+    if initial is not None and search["max_samples"] < needed:
+        raise ValueError(f"max_samples must be at least {needed} to finish the configured search and verification.")
     for section, key, lo, hi in [
         ("search", "min_valid_fraction", 0, 1),
         ("region", "basin_quantile", 0.5, 1),
@@ -100,7 +122,7 @@ def autonoise_config(config: Mapping) -> dict:
     return cfg
 
 
-def sample_reference(path: str, topology, count: int):
+def sample_reference(path: str, topology, count: int, *, start=0, stop=None, stride=1):
     """Read bounded, evenly spaced DCD frames without loading the full trajectory.
 
     Low-level DCD coordinates are Angstrom; MDTraj trajectories use nanometers.
@@ -108,9 +130,13 @@ def sample_reference(path: str, topology, count: int):
     """
     with filter_dcdplugin_messages(), md.formats.DCDTrajectoryFile(str(path)) as handle:
         n_frames = len(handle)
-        if n_frames < 8:
+        stop = n_frames if stop is None else stop
+        if not 0 <= start < stop <= n_frames or stride < 1:
+            raise ValueError(f"Invalid reference frame slice [{start}:{stop}:{stride}] for {path} ({n_frames} frames)")
+        available = range(start, stop, stride)
+        if len(available) < 8:
             raise ValueError(f"Reference trajectory needs at least 8 frames: {path}")
-        indices = np.unique(np.linspace(0, n_frames - 1, min(count, n_frames), dtype=int))
+        indices = start + stride * np.unique(np.linspace(0, len(available) - 1, min(count, len(available)), dtype=int))
         frames = []
         for index in indices:
             handle.seek(int(index))
@@ -224,6 +250,62 @@ def generate_mixed_noise(model, diffusion, requests, num_atoms, device, max_batc
     return np.concatenate(outputs)
 
 
+def generate_mixed_noise_v2(model, diffusion, requests, num_atoms, device, assets, enhanced_cfg,
+                            collective_smoother=None, max_batch_size=32, seed=42, x0_guidance=None):
+    """Enhanced-model counterpart of ``generate_mixed_noise``; returns physical nm.
+
+    The enhanced sampler takes one scalar noise scale per call, so requests are
+    grouped by scale. Each chunk's random stream is seeded by the AutoNoise seed
+    and its sample IDs only, so equal IDs at different scales start from the same
+    terminal noise (paired comparison) and OOM retries are reproducible. Output
+    is post-processed exactly like the enhanced sample stage (Kabsch alignment to
+    the training reference and optional local geometry refinement).
+    """
+    from common.diffusion_v2_sample import finalize_v2_batch, v2_sampler_settings
+
+    if max_batch_size < 1:
+        raise ValueError("max_batch_size must be positive.")
+    if not requests:
+        return np.empty((0, num_atoms, 3), dtype=np.float32)
+    if any(not np.isfinite(s) or s < 0 or i < 0 or int(i) != i for s, i in requests):
+        raise ValueError("Requests need finite nonnegative scales and nonnegative integer IDs.")
+    model.eval()
+    device = torch.device(device)
+    settings = v2_sampler_settings(enhanced_cfg)
+    output = np.empty((len(requests), num_atoms, 3), dtype=np.float32)
+    by_scale = {}
+    for position, (scale, sample_id) in enumerate(requests):
+        by_scale.setdefault(float(scale), []).append((int(sample_id), position))
+    done, batch_size = 0, max_batch_size
+    for scale in sorted(by_scale):
+        items = sorted(by_scale[scale])
+        offset = 0
+        while offset < len(items):
+            chunk = items[offset:offset + batch_size]
+            ids = [i for i, _ in chunk]
+            try:
+                with torch.random.fork_rng(devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []):
+                    chunk_seed = int(np.random.SeedSequence([seed, ids[0], len(ids)]).generate_state(1)[0])
+                    torch.manual_seed(chunk_seed)
+                    x_norm = diffusion.sample_batch(
+                        model, len(chunk), num_atoms, noise_scale=float(scale),
+                        collective_smoother=collective_smoother, x0_guidance=x0_guidance, **settings,
+                    )
+                final_nm, _ = finalize_v2_batch(x_norm, assets, model.angle_pairs, enhanced_cfg)
+            except torch.cuda.OutOfMemoryError:
+                if device.type != "cuda" or batch_size == 1:
+                    raise
+                batch_size = max(1, batch_size // 2)
+                torch.cuda.empty_cache()
+                logger.warning("CUDA OOM: retrying the same requests with batch size %d", batch_size)
+                continue
+            output[[p for _, p in chunk]] = final_nm.float().cpu().numpy()
+            offset += len(chunk)
+            done += len(chunk)
+            logger.info("Denoised %d/%d requests (enhanced, scale %.3g, batch %d)", done, len(requests), scale, len(chunk))
+    return output
+
+
 def _check_reference_bonds(topology, reference, cfg):
     bonds = np.asarray([(x.index, y.index) for x, y in topology.bonds], dtype=int).reshape(-1, 2)
     if not len(bonds):
@@ -246,7 +328,7 @@ def _check_reference_bonds(topology, reference, cfg):
 class StructureEvaluator:
     """A--B feature corridor with optional all-atom geometry filtering."""
 
-    def __init__(self, topology, a, b, cfg):
+    def __init__(self, topology, a, b, cfg, *, reference_groups=None):
         self.cfg = cfg
         selected = topology.select(cfg["reference"]["atomselect"])
         cap = cfg["reference"]["max_feature_atoms"]
@@ -288,7 +370,8 @@ class StructureEvaluator:
             if all(name in atoms for name in ("CA", "N", "C", "CB")):
                 chiral.append([atoms[name] for name in ("CA", "N", "C", "CB")])
         self.chiral = np.asarray(chiral, dtype=int).reshape(-1, 4)
-        reference = np.concatenate((a, b))
+        groups = reference_groups if reference_groups is not None else (a, b)
+        reference = np.concatenate(groups)
         self.bond_center = _check_reference_bonds(topology, reference, cfg)
         geo = cfg["geometry"]
         angles = self.angle_cosines(reference)
@@ -302,9 +385,15 @@ class StructureEvaluator:
         self.angle_limit = min(geo["max_angle_cosine_tolerance"], max(geo["angle_cosine_tolerance"], float(np.quantile(angle_error, .99)) * geo["reference_slack"]))
         self.clash_limit = int(np.ceil(np.quantile(self.clashes(reference), .99)))
         reference_valid = (bond_error <= self.bond_limit) & (angle_error <= self.angle_limit)
-        for name, mask in (("A", reference_valid[:len(a)]), ("B", reference_valid[len(a):])):
+        offset = 0
+        for name, group in zip(getattr(self, "state_names", ["A", "B"]), groups):
+            mask = reference_valid[offset:offset + len(group)]
+            offset += len(group)
             if mask.mean() < geo["reference_min_valid_fraction"]:
                 raise ValueError(f"Reference state {name} fails geometry validation for {1 - mask.mean():.1%} of frames; check topology/PBC/preparation.")
+        self._setup_regions(a, b)
+
+    def _setup_regions(self, a, b):
         fa, fb = self.features(a), self.features(b)
         self.origin = fa.mean(0)
         self.delta = fb.mean(0) - self.origin
@@ -313,7 +402,7 @@ class StructureEvaluator:
             raise ValueError("A/B references cannot be separated by the selected distance features.")
         ua, ra = self.project(fa)
         ub, rb = self.project(fb)
-        region = cfg["region"]
+        region = self.cfg["region"]
         q = region["basin_quantile"]
         # Padding prevents tiny reference-tail fluctuations from being rewarded
         # as novel intermediates just beyond an estimated basin quantile.
@@ -363,7 +452,7 @@ class StructureEvaluator:
         residual = np.sqrt(np.mean((delta - progress[:, None] * self.delta) ** 2, axis=1))
         return progress, residual
 
-    def evaluate(self, x):
+    def _geometry_evaluation(self, x):
         bond, angle = self.geometry_errors(x)
         clash = self.clashes(x)
         failures = dict(nonfinite_failed=~np.isfinite(x).all(axis=(1, 2)),
@@ -374,6 +463,10 @@ class StructureEvaluator:
         geometry_valid = ~np.logical_or.reduce(list(failures.values()))
         eligible = (~failures["nonfinite_failed"] if self.cfg["geometry"]["mode"] == "diagnostic"
                     else geometry_valid)
+        return bond, angle, clash, failures, geometry_valid, eligible
+
+    def evaluate(self, x):
+        bond, angle, clash, failures, geometry_valid, eligible = self._geometry_evaluation(x)
         features = self.features(x)
         progress, residual = self.project(features)
         inside = (eligible & (residual <= self.corridor_limit) & (progress >= self.progress_lower)
@@ -397,6 +490,125 @@ class StructureEvaluator:
                     a_progress_upper=self.a_upper, b_progress_lower=self.b_lower,
                     progress_range=[self.progress_lower, self.progress_upper],
                     corridor_rms_nm=self.corridor_limit)
+
+
+class MultiStateStructureEvaluator(StructureEvaluator):
+    """Union of pair corridors, excluding every empirical reference basin.
+
+    Each intermediate is assigned to exactly one closest corridor. Coverage is
+    reported as a graph of sampled state pairs, not as a two-basin bias change.
+    """
+
+    def __init__(self, topology, states, names, cfg):
+        self.state_names = list(names)
+        self.reference_states = states
+        super().__init__(topology, states[0], states[1], cfg, reference_groups=states)
+
+    def _setup_regions(self, a, b):
+        features = [self.features(x) for x in self.reference_states]
+        self.centers = np.asarray([x.mean(0) for x in features])
+        region = self.cfg["region"]
+        separation = np.sqrt(np.mean((self.centers[:, None] - self.centers[None, :]) ** 2, axis=-1))
+        np.fill_diagonal(separation, np.inf)
+        self.basin_radii = np.asarray([
+            max(1e-8, float(np.quantile(np.sqrt(np.mean((x - center) ** 2, axis=1)), region["basin_quantile"]))
+                + region["basin_margin"] * float(separation[i].min()))
+            for i, (x, center) in enumerate(zip(features, self.centers))])
+        self.corridors, self.skipped_pairs = [], []
+        for i, j in combinations(range(len(features)), 2):
+            origin = self.centers[i]
+            delta = self.centers[j] - origin
+            delta2 = float(delta @ delta)
+            name = self.state_names[i] + "|" + self.state_names[j]
+            if delta2 < 1e-12:
+                self.skipped_pairs.append({"pair": name, "reason": "indistinct means"})
+                continue
+            endpoint = np.concatenate((features[i], features[j])) - origin
+            progress = endpoint @ delta / delta2
+            residual = np.sqrt(np.mean((endpoint - progress[:, None] * delta) ** 2, axis=1))
+            pa, pb = progress[:len(features[i])], progress[len(features[i]):]
+            upper = float(np.quantile(pa, region["basin_quantile"]) + region["basin_margin"])
+            lower = float(np.quantile(pb, 1 - region["basin_quantile"]) - region["basin_margin"])
+            if upper >= lower:
+                self.skipped_pairs.append({"pair": name, "reason": "overlapping endpoint projections"})
+                continue
+            limit = max(region["corridor_floor_nm"], float(np.quantile(residual, .99)) * region["corridor_factor"])
+            self.corridors.append(dict(name=name, i=i, j=j, origin=origin, delta=delta,
+                                       delta2=delta2, lower=upper, upper=lower, limit=limit))
+        if not self.corridors:
+            raise ValueError("No distinguishable state pairs in the selected features.")
+
+    def evaluate(self, x):
+        bond, angle, clash, failures, geometry_valid, eligible = self._geometry_evaluation(x)
+        features = self.features(x)
+        distances = np.sqrt(np.mean((features[:, None] - self.centers[None]) ** 2, axis=-1))
+        scaled = distances / self.basin_radii
+        basin_membership = scaled <= 1
+        # A spherical radius includes transverse reference fluctuations. It
+        # must not extend an endpoint basin past the observed progress range
+        # toward another state. Retain the original A/B projection boundaries
+        # for every named pair as well as the global radial guard.
+        for pair in self.corridors:
+            u = (features - pair["origin"]) @ pair["delta"] / pair["delta2"]
+            basin_membership[:, pair["i"]] &= u <= pair["lower"]
+            basin_membership[:, pair["j"]] &= u >= pair["upper"]
+        nearest = np.argmin(np.where(basin_membership, scaled, np.inf), axis=1)
+        basin = eligible & basin_membership.any(axis=1)
+        labels = np.full(len(x), "invalid", dtype=f"U{max(12, max(map(len, self.state_names)))}")
+        labels[eligible] = "outlier"
+        labels[basin] = np.asarray(self.state_names)[nearest[basin]]
+        channel = np.full(len(x), "", dtype=f"U{2 * max(map(len, self.state_names)) + 1}")
+        progress = np.full(len(x), np.nan)
+        residual = np.full(len(x), np.nan)
+        best = np.full(len(x), np.inf)
+        for pair in self.corridors:
+            delta = features - pair["origin"]
+            u = delta @ pair["delta"] / pair["delta2"]
+            r = np.sqrt(np.mean((delta - u[:, None] * pair["delta"]) ** 2, axis=1))
+            # Compare physical feature distances so a very broad corridor does
+            # not win merely because its reference basin has greater variance.
+            take = (eligible & ~basin & (u > pair["lower"]) & (u < pair["upper"])
+                    & (r <= pair["limit"]) & (r < best))
+            labels[take] = "intermediate"
+            channel[take] = pair["name"]
+            progress[take], residual[take], best[take] = u[take], r[take], r[take]
+        inside = basin | (labels == "intermediate")
+        return dict(valid=inside, geometry_valid=geometry_valid, labels=labels, channel=channel,
+                    progress=progress, residual_nm=residual, features=features,
+                    bond_error=bond, angle_error=angle, clashes=clash, **failures)
+
+    def describe(self):
+        return dict(geometry_mode=self.cfg["geometry"]["mode"], state_names=self.state_names,
+                    valid_definition="Reference basins bounded by empirical radii and all pairwise endpoint projections, or intermediate corridors; strict mode additionally requires all-atom geometry.",
+                    feature_atoms=self.feature_atoms.tolist(), feature_pair_count=len(self.pairs),
+                    basin_radii_nm=dict(zip(self.state_names, self.basin_radii.tolist())),
+                    bond_relative_limit=self.bond_limit, angle_cosine_limit=self.angle_limit,
+                    clash_count_limit=self.clash_limit, chirality_checks=len(self.chiral),
+                    corridors=[{k: v for k, v in p.items() if k not in {"origin", "delta", "delta2"}}
+                               for p in self.corridors], skipped_pairs=self.skipped_pairs)
+
+
+def _coverage(pair_counts, names, minimum):
+    neighbors = {name: set() for name in names}
+    for pair, count in pair_counts.items():
+        if count >= minimum:
+            a, b = pair.split("|")
+            neighbors[a].add(b)
+            neighbors[b].add(a)
+    unseen, components = set(names), []
+    while unseen:
+        stack, found = [min(unseen)], set()
+        while stack:
+            name = stack.pop()
+            if name not in found:
+                found.add(name)
+                stack.extend(neighbors[name] - found)
+        unseen -= found
+        components.append(sorted(found))
+    return dict(covered_states=[name for name in names if neighbors[name]],
+                covered_pairs=sum(count >= minimum for count in pair_counts.values()),
+                components=components, connected=len(components) == 1,
+                largest_component_fraction=max(map(len, components)) / len(names))
 
 
 def _wilson(successes, n):
@@ -427,9 +639,15 @@ def summarize_candidates(records, cfg):
         intermediate = int(np.sum(labels == "intermediate"))
         ci = _wilson(b, a + b)
         feasible = valid / n >= cfg["search"]["min_valid_fraction"]
-        bias = 0
+        # A and B need not be generated in equal numbers: a scale is "two-sided" when the
+        # B fraction among basin samples lies in [f, 1 - f]; it is biased only when the
+        # Wilson interval lies entirely outside that band (f = 0.5 restores the strict
+        # equal-count criterion).
+        fmin = float(cfg["search"].get("min_state_fraction", .5))
+        bias, two_sided = 0, False
         if feasible and a + b >= cfg["search"]["min_basin_samples"]:
-            bias = -1 if ci[1] < .5 else (1 if ci[0] > .5 else 0)
+            bias = -1 if ci[1] < fmin else (1 if ci[0] > 1 - fmin else 0)
+            two_sided = fmin <= b / (a + b) <= 1 - fmin
         rows.append(dict(noise_scale=float(scale), samples=n, valid_fraction=valid / n,
                          valid_ci_low=_wilson(valid, n)[0], a_count=a, b_count=b,
                          geometry_valid_fraction=float(np.mean(record["geometry_valid"])) if "geometry_valid" in record else None,
@@ -437,12 +655,21 @@ def summarize_candidates(records, cfg):
                          outlier_count=int(np.sum(labels == "outlier")),
                          invalid_count=int(np.sum(labels == "invalid")),
                          b_fraction=b / (a + b) if a + b else None,
-                         b_fraction_ci_low=ci[0], b_fraction_ci_high=ci[1], bias=bias,
+                         b_fraction_ci_low=ci[0], b_fraction_ci_high=ci[1], bias=bias, two_sided=two_sided,
                          feasible=feasible, intermediate_clusters=len(clusters[scale]),
                          diversity_score=len(clusters[scale]) / n,
                          score=intermediate / n if feasible else 0.0))
         for key in ("nonfinite", "bond", "angle", "clash", "chirality"):
             rows[-1][key + "_failure_count"] = int(np.sum(record.get(key + "_failed", [])))
+        if "channel" in record:
+            names = list(reference_states(cfg["reference"]))
+            pairs = {a + "|" + b: int(np.sum(record["channel"] == a + "|" + b))
+                     for a, b in combinations(names, 2)}
+            coverage = _coverage(pairs, names, cfg["search"]["min_pair_samples"])
+            rows[-1].update(state_counts={name: int(np.sum(labels == name)) for name in names},
+                            pair_counts=pairs, coverage=coverage, bias=0,
+                            score=(intermediate / n * coverage["largest_component_fraction"]
+                                   * coverage["covered_pairs"] / max(1, len(pairs))) if feasible else 0.)
     return rows, clusters
 
 
@@ -456,6 +683,17 @@ def next_noise(rows, bounds):
 
     Multiple opposite-bias brackets are retained; no global monotonicity assumed.
     """
+    if rows and "coverage" in rows[0] and any(row["feasible"] for row in rows):
+        ordered = sorted(rows, key=lambda row: row["noise_scale"])
+        gaps = [(left, right) for left, right in zip(ordered, ordered[1:])]
+        if not gaps:
+            return None
+        # A multi-state objective has no scalar A/B sign change. Refine near
+        # the strongest coverage, keeping both sides of that candidate open.
+        left, right = max(gaps, key=lambda pair: (
+            max(_rank(pair[0]), _rank(pair[1])), pair[1]["noise_scale"] - pair[0]["noise_scale"]))
+        value = (left["noise_scale"] + right["noise_scale"]) / 2
+        return value if bounds[0] <= value <= bounds[1] else None
     brackets = find_brackets(rows)
     scales = sorted(row["noise_scale"] for row in rows)
     gaps = [(b - a, a, b) for a, b in zip(scales, scales[1:])
@@ -468,6 +706,10 @@ def next_noise(rows, bounds):
 
 
 def _rank(row):
+    if "coverage" in row:
+        c = row["coverage"]
+        return (row["feasible"], c["largest_component_fraction"], c["covered_pairs"],
+                row["intermediate_fraction"], row["diversity_score"], row["valid_fraction"])
     balance = abs(row["b_fraction"] - .5) if row["b_fraction"] is not None else 1.0
     return (row["feasible"], row["score"], row["diversity_score"], -balance, row["valid_fraction"])
 
@@ -476,12 +718,24 @@ def choose_recommendations(rows, clusters, cfg):
     """Require confirmed samples, feasibility, a bracket, and intermediate yield."""
     if not any(row["feasible"] for row in rows):
         return "no_valid_noise", []
+    if rows and "coverage" in rows[0]:
+        candidates = [row for row in rows if row["feasible"] and row["intermediate_clusters"]
+                      and row["samples"] >= cfg["search"]["verify_samples"]]
+        if cfg["search"]["require_connected_coverage"]:
+            candidates = [row for row in candidates if row["coverage"]["connected"]]
+        if not candidates:
+            return "no_verified_connected_coverage", []
+        ranked = sorted(candidates, key=_rank, reverse=True)
+        return "ok", [row["noise_scale"] for row in ranked[:cfg["search"]["recommendations"]]]
     brackets = find_brackets(rows)
-    if not brackets:
+    two_sided = [row for row in rows if row.get("two_sided")]
+    if not brackets and not two_sided:
         return "unbracketed", []
+    # Accept scales inside an A/B bracket, or scales that already produce both basins
+    # within the min_state_fraction band (no exact A/B balance required).
     candidates = [row for row in rows if row["feasible"] and row["intermediate_clusters"]
                   and row["samples"] >= cfg["search"]["verify_samples"]
-                  and any(lo <= row["noise_scale"] <= hi for lo, hi in brackets)]
+                  and (row.get("two_sided") or any(lo <= row["noise_scale"] <= hi for lo, hi in brackets))]
     if not candidates:
         return "no_verified_intermediate", []
     chosen, covered = [], set()
@@ -510,13 +764,22 @@ def _distribution_figure(rows, recommendations, status):
     ax = figure.subplots()
     x = np.arange(len(rows))
     totals = np.asarray([row["samples"] for row in rows])
-    counts = np.asarray([[row["a_count"], row["intermediate_count"], row["b_count"]] for row in rows])
+    multi = bool(rows and "state_counts" in rows[0])
+    names = list(rows[0]["state_counts"]) if multi else ["A", "B"]
+    if multi:
+        counts = np.asarray([[row["state_counts"][name] for name in names] + [row["intermediate_count"]] for row in rows])
+        from matplotlib import colormaps
+        colors = [colormaps["tab20"](i % 20) for i in range(len(names))] + ["#E6A23C", "#BDC3C7"]
+        legend_names = names + ["Intermediate", "Excluded"]
+    else:
+        counts = np.asarray([[row["a_count"], row["intermediate_count"], row["b_count"]] for row in rows])
+        colors = ["#3969AC", "#E6A23C", "#20A387", "#BDC3C7"]
+        legend_names = ["A", "I (intermediate)", "B", "Excluded"]
     excluded = totals - counts.sum(axis=1)
     counts = np.column_stack((counts, excluded))
     bottom = np.zeros(len(rows))
-    for column, (label, color) in enumerate(zip(
-            ("A", "I (intermediate)", "B", "Excluded"), ("#3969AC", "#E6A23C", "#20A387", "#BDC3C7"))):
-        if column == 3 and not excluded.any():
+    for column, (label, color) in enumerate(zip(legend_names, colors)):
+        if label == "Excluded" and not excluded.any():
             continue
         fraction = counts[:, column] / totals
         ax.bar(x, fraction, bottom=bottom, width=.66, label=label, color=color)
@@ -534,15 +797,41 @@ def _distribution_figure(rows, recommendations, status):
     ax.yaxis.set_major_formatter(PercentFormatter(1))
     selected = ", ".join(f"{value:g}" for value in recommendations)
     subtitle = f"Recommended: {selected}" if recommendations else f"No recommendation: {status.replace('_', ' ')}"
-    ax.set_title(f"A / I / B distribution for TMD proposals\n{subtitle}", pad=14)
+    title = f"{len(names)}-state distribution for TMD proposals" if multi else "A / I / B distribution for TMD proposals"
+    ax.set_title(f"{title}\n{subtitle}", pad=14)
     ax.legend(ncol=4, loc="upper center", bbox_to_anchor=(.5, -.18), frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
     figure.tight_layout()
     return figure
 
 
+def _save_pair_figure(out, rows):
+    if not rows or "pair_counts" not in rows[0]:
+        return None
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    names = list(rows[0]["pair_counts"])
+    data = np.array([[row["pair_counts"][name] for row in rows] for name in names])
+    fig = Figure(figsize=(max(8, len(rows)), max(4, len(names) * .4)))
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
+    im = ax.imshow(data / np.array([row["samples"] for row in rows]), aspect="auto", cmap="viridis")
+    for i in range(len(names)):
+        for j in range(len(rows)):
+            ax.text(j, i, str(data[i, j]), ha="center", va="center", color="white", fontsize=8)
+    ax.set_yticks(range(len(names)), labels=names)
+    ax.set_xticks(range(len(rows)), labels=[f"{row['noise_scale']:g}" for row in rows])
+    ax.set_xlabel("Reverse noise scale")
+    ax.set_title("Intermediate channel coverage (counts; color = fraction of all samples)")
+    fig.colorbar(im, ax=ax)
+    fig.tight_layout()
+    path = out / "state_pair_coverage.png"
+    fig.savefig(path, dpi=180)
+    return str(path.resolve())
+
+
 def _save_outputs(out, topology, coordinates, rows, recommendations, status, save_dcd):
-    """Write only the distribution PNG and, optionally, one full-atom DCD per noise."""
+    """Write the distribution PNG and, optionally, one full-atom DCD per noise."""
     figure = _distribution_figure(rows, recommendations, status)
     plot_path = out / "noise_distribution.png"
     figure.savefig(str(plot_path), dpi=180)
@@ -560,18 +849,34 @@ def _save_outputs(out, topology, coordinates, rows, recommendations, status, sav
     return {"distribution_plot": str(plot_path.resolve()), "dcd_files": paths}
 
 
+def _enhanced_diffusion(generative, device):
+    from utils.diffusion_v2 import EnhancedDiffusion
+    enhanced_cfg = generative.get("enhanced", {}) or {}
+    return EnhancedDiffusion(
+        timesteps=int(generative["diffusion"]["timesteps"]),
+        beta_schedule=str(generative["diffusion"].get("beta_schedule", "cosine")),
+        device=device,
+        prediction_type=str(enhanced_cfg.get("prediction_type", "v")),
+        zero_terminal_snr=bool(enhanced_cfg.get("zero_terminal_snr", True)),
+        min_snr_gamma=float(enhanced_cfg.get("min_snr_gamma", 5.0)),
+    )
+
+
 def run_autonoise(config: Mapping, *, dry_run=False, diagnostic_only=False) -> dict:
     """Calibrate a resolved Gen-COMPAS config without mutating caller settings."""
     cfg = autonoise_config(config)
     if not cfg["enabled"]:
         return {"status": "disabled", "message": "Set Generative.autonoise.enabled: true to run calibration."}
+    from common.config import generative_variant_name
+    enhanced = generative_variant_name(config) == "enhanced"
     generative = deepcopy(config["Generative"])
     checkpoint = Path(generative["inference"]["checkpoint"] or "")
     topology_path = Path(generative["data"].get("topology_path") or generative["data"].get("psf_path") or "")
     contract_path = checkpoint.parent / generative.get("coordinate_contract", {}).get("filename", "coordinate_contract.pt")
     files = {"checkpoint": checkpoint, "topology": topology_path, "coordinate_contract": contract_path}
-    for state in ("state_a", "state_b"):
-        files[state] = Path(cfg["reference"][state] or "")
+    state_specs = reference_states(cfg["reference"])
+    for name, spec in state_specs.items():
+        files[f"state:{name}"] = Path(spec["dcd_path"])
     for name, path in files.items():
         if not path.is_file():
             raise FileNotFoundError(f"AutoNoise {name} file not found: {path}")
@@ -594,70 +899,158 @@ def run_autonoise(config: Mapping, *, dry_run=False, diagnostic_only=False) -> d
     if len(alignment) < 3 or np.any(alignment < 0) or np.any(alignment >= topology.n_atoms):
         raise ValueError("Invalid coordinate-contract alignment atom indices.")
     states, normalized, frame_indices = [], [], {}
-    for state in ("state_a", "state_b"):
-        traj, indices = sample_reference(str(files[state]), topology, cfg["reference"]["frames_per_state"])
+    for state, spec in state_specs.items():
+        traj, indices = sample_reference(spec["dcd_path"], topology, cfg["reference"]["frames_per_state"],
+                                         start=spec["start"], stop=spec["stop"], stride=spec["stride"])
         traj.superpose(reference, atom_indices=alignment, ref_atom_indices=alignment)
         states.append(traj.xyz)
         coords = (traj.xyz - mean) / std
         normalized.append(coords - coords.mean(axis=1, keepdims=True))
         frame_indices[state] = indices
     report["reference_frame_indices"] = frame_indices
+    report["state_names"] = list(state_specs)
     # Also guard diagnostic-only calls: a DCD's atom count cannot establish
     # that its coordinates have the same atom order as the supplied topology.
     _check_reference_bonds(topology, np.concatenate(states), cfg)
     if cfg["terminal_check"]["enabled"] or diagnostic_only:
-        diffusion = Diffusion(**generative["diffusion"], device="cpu")
-        report["terminal_check"] = terminal_separability(*normalized, float(diffusion.alphas_cumprod[-1]), cfg["terminal_check"]["train_fraction"])
+        if enhanced:
+            terminal = _enhanced_diffusion(generative, "cpu")
+        else:
+            terminal = Diffusion(**generative["diffusion"], device="cpu")
+        alpha_bar_terminal = float(terminal.alphas_cumprod[-1])
+        if len(states) == 2:
+            report["terminal_check"] = terminal_separability(*normalized, alpha_bar_terminal, cfg["terminal_check"]["train_fraction"])
+        else:
+            names = list(state_specs)
+            report["terminal_check"] = {names[i] + "|" + names[j]: terminal_separability(
+                normalized[i], normalized[j], alpha_bar_terminal, cfg["terminal_check"]["train_fraction"])
+                for i, j in combinations(range(len(states)), 2)}
     if diagnostic_only:
         report["status"] = "diagnostic_only"
         return report
-    evaluator = StructureEvaluator(topology, *states, cfg)
+    evaluator = (MultiStateStructureEvaluator(topology, states, list(state_specs), cfg)
+                 if cfg["reference"].get("states") is not None else StructureEvaluator(topology, *states, cfg))
     report["evaluator"] = evaluator.describe()
+    report["reference_region_counts"] = {}
+    for name, xyz in zip(state_specs, states):
+        labels, counts = np.unique(evaluator.evaluate(xyz)["labels"], return_counts=True)
+        report["reference_region_counts"][name] = dict(zip(labels.tolist(), counts.tolist()))
     out.mkdir(parents=True, exist_ok=True)
     device = setup_device(generative.get("device"))
-    model, diffusion, _, _, _ = setup_model_and_diffusion(generative, device)
-    records, coordinates = {}, {}
-    search = cfg["search"]
+    pool = None
+    if enhanced:
+        from common.multigpu_sampling import V2SamplerPool, sampling_devices
+        devices = sampling_devices(generative)
+        if devices:
+            pool = V2SamplerPool(generative, devices)
+    try:
+        if enhanced and pool is not None:
+            enhanced_cfg = generative.get("enhanced", {}) or {}
+            chirality_guide = None
+            report["variant"] = "enhanced"
+            report["sampling_devices"] = list(pool.devices)
+            report["enhanced_sampling"] = {k: enhanced_cfg.get(k) for k in (
+                "sampler", "sampling_steps", "ddim_eta", "noise_schedule_mode", "refine_fraction",
+                "refine_noise_scale", "collective_sigma_res", "collective_explore_gain",
+                "geometry_refinement", "geometry_refinement_iters", "chirality_guidance",
+                "chirality_guidance_start", "chirality_guidance_strength", "chirality_guidance_final")}
+        elif enhanced:
+            from common.diffusion_v2_sample import load_v2_sampling_assets
+            from common.diffusion_v2_train import build_enhanced_model
+            from utils.diffusion_v2 import build_collective_smoother
+            enhanced_cfg = generative.get("enhanced", {}) or {}
+            model = build_enhanced_model(generative["model"], enhanced_cfg, topology, device)
+            model.load_state_dict(torch.load(str(checkpoint), map_location=device, weights_only=True))
+            model.eval()
+            diffusion = _enhanced_diffusion(generative, device)
+            assets = load_v2_sampling_assets(str(checkpoint.parent), device)
+            smoother = build_collective_smoother(
+                topology, sigma_res=float(enhanced_cfg.get("collective_sigma_res", 3.0)), device=device)
+            from common.diffusion_v2_sample import build_chirality_guidance
+            chirality_guide = build_chirality_guidance(topology, assets, enhanced_cfg)
+            report["variant"] = "enhanced"
+            report["enhanced_sampling"] = {k: enhanced_cfg.get(k) for k in (
+                "sampler", "sampling_steps", "ddim_eta", "noise_schedule_mode", "refine_fraction",
+                "refine_noise_scale", "collective_sigma_res", "collective_explore_gain",
+                "geometry_refinement", "geometry_refinement_iters", "chirality_guidance",
+                "chirality_guidance_start", "chirality_guidance_strength", "chirality_guidance_final")}
+        else:
+            model, diffusion, _, _, _ = setup_model_and_diffusion(generative, device)
+        records, coordinates = {}, {}
+        search = cfg["search"]
 
-    def acquire(targets, stage):
-        remaining = search["max_samples"] - sum(len(x["labels"]) for x in records.values())
-        jobs = [(float(scale), i) for scale, total in targets.items()
-                for i in range(len(records[scale]["labels"]) if scale in records else 0, total)]
-        # Interleave candidates to keep small pilot batches full.
-        jobs.sort(key=lambda x: (x[1], x[0]))
-        jobs = jobs[:remaining]
-        if not jobs:
-            return
-        logger.info("AutoNoise %s: %d requests at %s", stage, len(jobs), sorted({x[0] for x in jobs}))
-        generated = generate_mixed_noise(model, diffusion, jobs, topology.n_atoms, device,
-                                         search["max_batch_size"], cfg["seed"])
-        physical = (generated * std + mean).astype(np.float32)
-        for scale in sorted({x[0] for x in jobs}):
-            mask = np.asarray([s == scale for s, _ in jobs])
-            chunk = physical[mask]
-            result = evaluator.evaluate(chunk)
-            if scale in records:
-                records[scale] = {k: np.concatenate((records[scale][k], v)) for k, v in result.items()}
-                coordinates[scale] = np.concatenate((coordinates[scale], chunk))
+        def acquire(targets, stage):
+            remaining = search["max_samples"] - sum(len(x["labels"]) for x in records.values())
+            jobs = [(float(scale), i) for scale, total in targets.items()
+                    for i in range(len(records[scale]["labels"]) if scale in records else 0, total)]
+            # Interleave candidates to keep small pilot batches full.
+            jobs.sort(key=lambda x: (x[1], x[0]))
+            jobs = jobs[:remaining]
+            if not jobs:
+                return
+            logger.info("AutoNoise %s: %d requests at %s", stage, len(jobs), sorted({x[0] for x in jobs}))
+            if pool is not None:
+                physical = pool.mixed_noise(jobs, search["max_batch_size"], cfg["seed"])
+            elif enhanced:
+                physical = generate_mixed_noise_v2(model, diffusion, jobs, topology.n_atoms, device, assets,
+                                                   enhanced_cfg, smoother, search["max_batch_size"], cfg["seed"],
+                                                   x0_guidance=chirality_guide)
             else:
-                records[scale], coordinates[scale] = result, chunk
+                generated = generate_mixed_noise(model, diffusion, jobs, topology.n_atoms, device,
+                                                 search["max_batch_size"], cfg["seed"])
+                physical = (generated * std + mean).astype(np.float32)
+            for scale in sorted({x[0] for x in jobs}):
+                mask = np.asarray([s == scale for s, _ in jobs])
+                chunk = physical[mask]
+                result = evaluator.evaluate(chunk)
+                if scale in records:
+                    records[scale] = {k: np.concatenate((records[scale][k], v)) for k, v in result.items()}
+                    coordinates[scale] = np.concatenate((coordinates[scale], chunk))
+                else:
+                    records[scale], coordinates[scale] = result, chunk
 
-    lo, hi = search["bounds"]
-    acquire({s: search["pilot_samples"] for s in (lo, (lo + hi) / 2, hi)}, "pilot")
-    for iteration in range(search["refine_rounds"]):
+        lo, hi = search["bounds"]
+        initial = search.get("initial_scales") or (lo, (lo + hi) / 2, hi)
+        acquire({s: search["pilot_samples"] for s in initial}, "pilot")
+        for iteration in range(search["refine_rounds"]):
+            rows, _ = summarize_candidates(records, cfg)
+            candidate = next_noise(rows, search["bounds"])
+            if candidate is None or sum(row["samples"] for row in rows) >= search["max_samples"]:
+                break
+            acquire({candidate: search["pilot_samples"]}, f"refine_{iteration + 1}")
         rows, _ = summarize_candidates(records, cfg)
-        candidate = next_noise(rows, search["bounds"])
-        if candidate is None or sum(row["samples"] for row in rows) >= search["max_samples"]:
-            break
-        acquire({candidate: search["pilot_samples"]}, f"refine_{iteration + 1}")
-    rows, _ = summarize_candidates(records, cfg)
-    finalists = sorted(rows, key=_rank, reverse=True)[:search["verify_top_k"]]
-    acquire({row["noise_scale"]: search["verify_samples"] for row in finalists}, "verify")
-    rows, clusters = summarize_candidates(records, cfg)
-    status, recommendations = choose_recommendations(rows, clusters, cfg)
-    report.update(status=status, scores=rows, brackets=find_brackets(rows),
-                  recommended_noise_scales=recommendations,
-                  generated_samples=sum(row["samples"] for row in rows),
-                  interpretation="Geometric intermediates only. This does not establish transition paths, committors, equilibrium weights, or kinetics.")
-    report.update(_save_outputs(out, topology, coordinates, rows, recommendations, status, cfg["save_dcd"]))
+        finalists = sorted(rows, key=_rank, reverse=True)[:search["verify_top_k"]]
+        acquire({row["noise_scale"]: search["verify_samples"] for row in finalists}, "verify")
+        rows, clusters = summarize_candidates(records, cfg)
+        status, recommendations = choose_recommendations(rows, clusters, cfg)
+        report.update(status=status, scores=rows, brackets=find_brackets(rows),
+                      recommended_noise_scales=recommendations,
+                      generated_samples=sum(row["samples"] for row in rows),
+                      interpretation="Geometric intermediates only. This does not establish transition paths, committors, equilibrium weights, or kinetics.")
+        report.update(_save_outputs(out, topology, coordinates, rows, recommendations, status, cfg["save_dcd"]))
+        report["pair_coverage_plot"] = _save_pair_figure(out, rows)
+        report["search_settings"] = search
+        with (out / "sample_labels.csv").open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["noise_scale", "sample_id", "dcd_frame", "region", "channel", "geometry_valid"])
+            for scale, record in sorted(records.items()):
+                dcd_frame = 0
+                for i, label in enumerate(record["labels"]):
+                    finite = not bool(record["nonfinite_failed"][i])
+                    writer.writerow([scale, i, dcd_frame if finite and cfg["save_dcd"] else "", label,
+                                     record.get("channel", [""] * len(record["labels"]))[i],
+                                     bool(record["geometry_valid"][i])])
+                    dcd_frame += int(finite)
+        if pool is not None:
+            summary = pool.chirality_summary()
+            pool.close()
+            if summary is not None:
+                report["chirality_guidance_inverted_by_step"] = summary
+        elif enhanced and chirality_guide is not None:
+            # Mean fraction of inverted CA centres in the guided x0 prediction at each sampling step.
+            report["chirality_guidance_inverted_by_step"] = chirality_guide.summary()
+        (out / "calibration_report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    finally:
+        if pool is not None:
+            pool.close()
     return report

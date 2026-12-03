@@ -78,7 +78,7 @@ def read_colvars_traj(path: str) -> pd.DataFrame:
                     colnames = tokens
             else:
                 break
-    df = pd.read_csv(path, sep="\s+", comment="#", header=None)
+    df = pd.read_csv(path, sep=r"\s+", comment="#", header=None)
     if colnames is not None and len(colnames) == df.shape[1]:
         df.columns = colnames
     else:

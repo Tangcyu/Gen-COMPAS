@@ -255,6 +255,7 @@ def test_nested_settings_inherit_defaults_and_survive_iteration_resolution(tmp_p
     monkeypatch.chdir(tmp_path)
     supplied = {"Workflow": {"initial_diffusion_data": {"dcd_path": "initial.dcd", "topology_path": "top.psf"}},
                 "Generative": {"autonoise": {"enabled": True, "geometry": {"mode": "strict"},
+                                             "reference": {"state_a": "a.dcd", "state_b": "b.dcd"},
                                              "search": {"bounds": [1, 4]}}}}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(supplied))
@@ -290,6 +291,7 @@ def make_run_config(tmp_path):
                                          coord_mean=coords.mean((0, 1)), coord_std=coords.std((0, 1)) + 1e-8)
     save_coordinate_contract(contract, str(tmp_path / "coordinate_contract.pt"), str(tmp_path / "ref.pdb"), topology)
     cfg = deepcopy(DEFAULT_CONFIG)
+    cfg["Generative"]["variant"] = "original"   # checkpoint below is a legacy DiffusionModel
     cfg["Generative"]["device"] = "cpu"
     cfg["Generative"]["data"]["topology_path"] = str(top_path)
     model_cfg = dict(node_feature_dim=8, time_embedding_dim=8, hidden_dim=8, num_schnet_layers=1,
@@ -321,7 +323,9 @@ def test_real_checkpoint_end_to_end_and_budget(tmp_path, device):
     assert report["status"] in ("no_valid_noise", "unbracketed", "no_verified_intermediate", "ok")
     assert cfg == original
     assert (tmp_path / "out" / "noise_distribution.png").is_file()
-    assert set(path.suffix for path in (tmp_path / "out").iterdir()) <= {".png", ".dcd"}
+    assert set(path.suffix for path in (tmp_path / "out").iterdir()) <= {".png", ".dcd", ".csv", ".json"}
+    assert (tmp_path / "out" / "sample_labels.csv").is_file()
+    assert (tmp_path / "out" / "calibration_report.json").is_file()
     scores = {row["noise_scale"]: row for row in report["scores"]}
     for scale, path in report["dcd_files"].items():
         trajectory = md.load_dcd(path, top=cfg["Generative"]["data"]["topology_path"])
@@ -400,7 +404,8 @@ def test_search_loop_finds_and_verifies_a_useful_noise(tmp_path, monkeypatch):
     assert report["recommended_noise_scales"]
     assert all(2 <= s <= 4 for s in report["recommended_noise_scales"])
     assert report["generated_samples"] <= 112
-    assert [path.name for path in (tmp_path / "out").iterdir()] == ["noise_distribution.png"]
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == [
+        "calibration_report.json", "noise_distribution.png", "sample_labels.csv"]
     assert report["dcd_files"] == {}
     for row in report["scores"]:
         assert row["geometry_valid_fraction"] == 0.
@@ -428,3 +433,32 @@ def test_workflow_autonoise_cli_dry_run(tmp_path, capsys):
 def test_disabled_calibration_has_no_side_effects(tmp_path):
     assert run_autonoise({"Generative": {"autonoise": {"enabled": False}}})["status"] == "disabled"
     assert list(tmp_path.iterdir()) == []
+
+
+def test_unequal_a_b_counts_are_accepted_within_min_state_fraction():
+    cfg = deepcopy(DEFAULT_AUTONOISE)
+    cfg["search"].update(verify_samples=16, min_basin_samples=8)
+    # 3:1 A:B plus intermediates, no scale that is B-dominated: no A/B bracket exists.
+    records = {
+        .5: fake_record(["A"] * 16, [[0, 0]] * 16),
+        2.: fake_record(["A"] * 9 + ["B"] * 3 + ["intermediate"] * 4, [[0, 0]] * 9 + [[3, 3]] * 3 + [[1, 1]] * 4),
+    }
+    rows, clusters = summarize_candidates(records, cfg)
+    row = next(x for x in rows if x["noise_scale"] == 2.)
+    assert row["two_sided"] and row["bias"] == 0 and row["b_fraction"] == .25
+    assert choose_recommendations(rows, clusters, cfg) == ("ok", [2.])
+    # min_state_fraction 0.5 restores the strict equal-count requirement.
+    cfg["search"]["min_state_fraction"] = .5
+    rows, clusters = summarize_candidates(records, cfg)
+    assert choose_recommendations(rows, clusters, cfg)[0] == "unbracketed"
+    # Too lopsided (B fraction below the band) is still rejected.
+    cfg["search"]["min_state_fraction"] = .3
+    rows, clusters = summarize_candidates(records, cfg)
+    assert choose_recommendations(rows, clusters, cfg)[0] == "unbracketed"
+
+
+@pytest.mark.parametrize("value", [-0.1, 0.6, True])
+def test_min_state_fraction_is_validated(value):
+    from common.diffusion_autonoise import autonoise_config
+    with pytest.raises(ValueError, match="min_state_fraction"):
+        autonoise_config({"Generative": {"autonoise": {"search": {"min_state_fraction": value}}}})

@@ -6,6 +6,9 @@ seed: 42
 save_dcd: true
 
 reference:
+  # states accepts arbitrary names mapped to paths or {dcd_path, start, stop, stride}.
+  # Frame start is inclusive and stop is exclusive, both zero-based.
+  states: null
   state_a: null
   state_b: null
   frames_per_state: 64
@@ -14,6 +17,7 @@ reference:
 
 search:
   bounds: [0.5, 5.0]
+  initial_scales: null
   pilot_samples: 32
   refine_rounds: 3
   verify_top_k: 3
@@ -22,7 +26,12 @@ search:
   max_batch_size: 32
   min_valid_fraction: 0.8
   min_basin_samples: 8
+  # A and B need not be generated in equal numbers: a noise is acceptable when the B fraction
+  # of basin samples is in [min_state_fraction, 1 - min_state_fraction]; 0.5 = strict equal counts.
+  min_state_fraction: 0.2
   recommendations: 2
+  min_pair_samples: 3
+  require_connected_coverage: true
 
 # Diagnostic mode keeps local defects for subsequent CA-targeted MD.
 # Strict mode additionally excludes samples that fail these checks.

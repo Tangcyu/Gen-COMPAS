@@ -26,9 +26,10 @@ automatic default-section loading; use `--config configs/Full.yaml` to select it
 | --- | --- |
 | Clustering | [Clustering.yaml](Clustering.yaml) |
 | FEL_estimate | [FEL_estimate.yaml](FEL_estimate.yaml) |
-| Generative | [Generative.autonoise.yaml](Generative.autonoise.yaml), [Generative.coordinate_contract.yaml](Generative.coordinate_contract.yaml), [Generative.data.yaml](Generative.data.yaml), [Generative.diffusion.yaml](Generative.diffusion.yaml), [Generative.inference.yaml](Generative.inference.yaml), [Generative.model.yaml](Generative.model.yaml), [Generative.training.yaml](Generative.training.yaml), [Generative.yaml](Generative.yaml) |
+| Generative | [Generative.autonoise.yaml](Generative.autonoise.yaml), [Generative.coordinate_contract.yaml](Generative.coordinate_contract.yaml), [Generative.data.yaml](Generative.data.yaml), [Generative.diffusion.yaml](Generative.diffusion.yaml), [Generative.enhanced.yaml](Generative.enhanced.yaml), [Generative.inference.yaml](Generative.inference.yaml), [Generative.model.yaml](Generative.model.yaml), [Generative.training.yaml](Generative.training.yaml), [Generative.yaml](Generative.yaml) |
 | NAMD | [NAMD.execution.yaml](NAMD.execution.yaml), [NAMD.phases.yaml](NAMD.phases.yaml), [NAMD.targets.yaml](NAMD.targets.yaml), [NAMD.yaml](NAMD.yaml) |
 | Occupancy | [Occupancy.yaml](Occupancy.yaml) |
+| OpenMM | [OpenMM.cupotential.yaml](OpenMM.cupotential.yaml), [OpenMM.execution.yaml](OpenMM.execution.yaml), [OpenMM.native.yaml](OpenMM.native.yaml), [OpenMM.phases.yaml](OpenMM.phases.yaml), [OpenMM.platform.yaml](OpenMM.platform.yaml), [OpenMM.simulation.yaml](OpenMM.simulation.yaml), [OpenMM.targets.yaml](OpenMM.targets.yaml), [OpenMM.yaml](OpenMM.yaml) |
 | RiteWeight | [RiteWeight.colvars.yaml](RiteWeight.colvars.yaml), [RiteWeight.committor_labels.yaml](RiteWeight.committor_labels.yaml), [RiteWeight.features.yaml](RiteWeight.features.yaml), [RiteWeight.io.yaml](RiteWeight.io.yaml), [RiteWeight.outputs.yaml](RiteWeight.outputs.yaml), [RiteWeight.pairing.yaml](RiteWeight.pairing.yaml), [RiteWeight.pmf_output.yaml](RiteWeight.pmf_output.yaml), [RiteWeight.riteweight.yaml](RiteWeight.riteweight.yaml), [RiteWeight.yaml](RiteWeight.yaml) |
 | VCN | [VCN.yaml](VCN.yaml) |
 | Workflow | [Workflow.initial_diffusion_data.yaml](Workflow.initial_diffusion_data.yaml), [Workflow.yaml](Workflow.yaml) |

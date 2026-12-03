@@ -1,0 +1,3 @@
+# Defaults for OpenMM.phases; override under OpenMM.phases in your run YAML.
+tmd: true
+unbiased: true

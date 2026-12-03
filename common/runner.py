@@ -15,6 +15,7 @@ STEP_NAMES = (
     "clustering",
     "occupancy",
     "namd",
+    "openmm",
     "riteweight",
     "fel_estimate",
 )
@@ -23,6 +24,16 @@ STEP_NAMES = (
 def run_step(step: str, config: Mapping[str, Any]):
     """Run one configured Gen-COMPAS step and return its outputs."""
     if step == "train_diffusion":
+        from common.config import generative_variant_banner, generative_variant_name
+        variant = generative_variant_name(config)
+        print(f"[train_diffusion] {generative_variant_banner(config)}", flush=True)
+        if config["Generative"]["training"].get("distributed", {}).get("enabled", False):
+            # The launcher selects the original or enhanced trainer module.
+            from tools.diffusion_torchrun import run_distributed_training
+            return run_distributed_training(config)
+        if variant == "enhanced":
+            from common.diffusion_v2_train import train_diffusion_model_v2
+            return train_diffusion_model_v2(config["Generative"])
         from common.diffusion_train import train_diffusion_model
         return train_diffusion_model(config["Generative"])
     if step == "autonoise_diffusion":
@@ -39,6 +50,11 @@ def run_step(step: str, config: Mapping[str, Any]):
         if config["Generative"].get("autonoise", {}).get("enabled", False):
             from common.autonoise_state import apply_autonoise_selection
             apply_autonoise_selection(config)
+        from common.config import generative_variant_banner, generative_variant_name
+        print(f"[sample_diffusion] {generative_variant_banner(config)}", flush=True)
+        if generative_variant_name(config) == "enhanced":
+            from common.diffusion_v2_sample import run_diffusion_inference_v2
+            return run_diffusion_inference_v2(config["Generative"])
         from common.diffusion_sample import run_diffusion_inference
         return run_diffusion_inference(config["Generative"])
     if step == "train_committor":
@@ -56,6 +72,9 @@ def run_step(step: str, config: Mapping[str, Any]):
     if step == "namd":
         from tools.namd import run_namd_workflow
         return run_namd_workflow(config["NAMD"])
+    if step == "openmm":
+        from tools.openmm_md import run_openmm_workflow
+        return run_openmm_workflow(config["OpenMM"])
     if step == "riteweight":
         from tools.riteweight import run_riteweight
         return run_riteweight(config["RiteWeight"])

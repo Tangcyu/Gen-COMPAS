@@ -6,7 +6,7 @@ import torch
 def JAB(q_0, q_t, weights):
     L = torch.sum(weights * torch.square(q_0 - q_t))
     # L = torch.mean(torch.square(q_0 - q_t))
-    return L / torch.sum(weights).clamp_min(torch.finfo(weights.dtype).eps)
+    return L / torch.sum(weights).clamp_min(torch.finfo(weights.dtype).tiny)
     # return L
 
 

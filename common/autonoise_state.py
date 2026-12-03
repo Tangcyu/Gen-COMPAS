@@ -7,6 +7,7 @@ from pathlib import Path
 
 from common.config import deep_merge
 from configs import load_defaults
+from common.autonoise_reference import reference_states
 
 
 def calibration_fingerprint(config):
@@ -22,9 +23,9 @@ def calibration_fingerprint(config):
     checkpoint = Path(g["inference"]["checkpoint"])
     contract = checkpoint.parent / g.get("coordinate_contract", {}).get("filename", "coordinate_contract.pt")
     paths = {"checkpoint": checkpoint, "contract": contract,
-             "topology": Path(g["data"].get("topology_path") or g["data"].get("psf_path")),
-             "state_a": Path(settings["reference"]["state_a"] or ""),
-             "state_b": Path(settings["reference"]["state_b"] or "")}
+             "topology": Path(g["data"].get("topology_path") or g["data"].get("psf_path"))}
+    states = reference_states(settings["reference"])
+    paths.update({f"state:{name}": Path(spec["dcd_path"]) for name, spec in states.items()})
     inputs = {}
     for name, path in paths.items():
         if not path.is_file():
@@ -38,8 +39,15 @@ def calibration_fingerprint(config):
                     digest.update(block)
             identity["sha256"] = digest.hexdigest()
         inputs[name] = identity
-    payload = {"iteration": config["Workflow"]["runtime"]["iteration"], "inputs": inputs,
+    payload = {"calibration_version": 3, "state_order": list(states),
+               "iteration": config["Workflow"]["runtime"]["iteration"], "inputs": inputs,
                "model": g["model"], "diffusion": g["diffusion"], "settings": settings}
+    # An enhanced-model selection is only valid for the same enhanced sampler and
+    # post-processing settings, so those enter its fingerprint too.
+    from common.config import generative_variant_name
+    if generative_variant_name(config) == "enhanced":
+        payload["variant"] = "enhanced"
+        payload["enhanced"] = g.get("enhanced", {})
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 

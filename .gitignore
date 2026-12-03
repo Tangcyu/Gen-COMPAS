@@ -9,3 +9,8 @@ helper/bin/
 
 .venv/
 venv/
+.pytest_cache/
+
+# Local working files
+TEST.Sampling/
+local/

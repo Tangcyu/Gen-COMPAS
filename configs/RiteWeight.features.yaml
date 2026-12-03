@@ -5,6 +5,7 @@ internal_zmat:
   atom_order: null
   max_atoms: null
   order: index
+  # scheme: sequential (default; chain Z-matrix with sin/cos dihedrals). fixed_anchor = legacy.
 distances:
   atom_pairs: []
 cache:

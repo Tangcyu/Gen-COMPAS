@@ -29,6 +29,8 @@ dependencies = [
 
 [project.optional-dependencies]
 gui-build = ["pyinstaller>=6"]
+openmm = ["openmm>=8.4"]
+cupotential = ["nv-openmm-plugin>=0.3.5"]
 
 [project.urls]
 Homepage = "https://github.com/Tangcyu/Gen-COMPAS"

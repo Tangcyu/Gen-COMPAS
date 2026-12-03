@@ -197,3 +197,57 @@ def test_get_tk_font_backend_handles_unsupported_query():
         tk = TclInterpreter()
 
     assert get_tk_font_backend(Root()) == "unknown"
+
+
+def test_validation_accepts_openmm_namd_templates_and_native_modes():
+    namd_tpl_cfg = complete_config(
+        {
+            "Workflow": {
+                "md_engine": "openmm",
+                "initial_diffusion_data": {
+                    "dcd_path": "/data/initial.dcd",
+                    "topology_path": "/data/initial.psf",
+                },
+                "run_fel": False,
+            },
+            "Occupancy": {
+                "topology_file": "/data/full.psf",
+                "pdb_file": "/data/full.pdb",
+            },
+            "OpenMM": {
+                "input_mode": "namd_templates",
+                "template_path": "/data/NAMD_inputs",
+            },
+            "RiteWeight": {
+                "io": {"topology": "/data/full.psf"},
+                "committor_labels": {"enabled": False},
+            },
+        }
+    )
+    assert validate_workflow_config(namd_tpl_cfg) == []
+
+    native_cfg = complete_config(
+        {
+            "Workflow": {
+                "md_engine": "openmm",
+                "initial_diffusion_data": {
+                    "dcd_path": "/data/initial.dcd",
+                    "topology_path": "/data/initial.psf",
+                },
+                "run_fel": False,
+            },
+            "Occupancy": {
+                "topology_file": "/data/full.psf",
+                "pdb_file": "/data/full.pdb",
+            },
+            "OpenMM": {
+                "input_mode": "native",
+                "native": {"topology": "/data/solvated.pdb"},
+            },
+            "RiteWeight": {
+                "io": {"topology": "/data/full.psf"},
+                "committor_labels": {"enabled": False},
+            },
+        }
+    )
+    assert validate_workflow_config(native_cfg) == []

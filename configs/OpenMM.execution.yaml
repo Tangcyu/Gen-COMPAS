@@ -1,0 +1,10 @@
+# Defaults for OpenMM.execution; override under OpenMM.execution in your run YAML.
+device: gpu
+parallel_jobs: 1
+dry_run: false
+cpu:
+  threads_per_job: 4
+gpu:
+  devices:
+  - '0'
+  threads_per_job: 1

@@ -6,3 +6,9 @@ weight_decay: 1.0e-06
 grad_clip: 1.0
 num_workers: 4
 save_interval: 50
+# Multi-GPU training: one model, torchrun data parallelism over the visible GPUs.
+# batch_size is per GPU. cache_dir (required when enabled) should be host-local.
+distributed:
+  enabled: false
+  nproc_per_node: null  # null = all visible GPUs
+  cache_dir: null

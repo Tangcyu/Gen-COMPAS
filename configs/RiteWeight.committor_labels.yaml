@@ -5,6 +5,7 @@ cvs_to_label:
 - CV2
 basin_A: null
 basin_B: null
-basin_size: null
+basin_size: null      # half-width(s) of basin A (and of B unless basin_size_B is set)
+basin_size_B: null    # optional half-width(s) of basin B
 k_prefactor: 1.0
 angle_unit: degree

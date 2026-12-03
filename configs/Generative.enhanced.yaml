@@ -1,0 +1,37 @@
+# Defaults for Generative.enhanced (the default diffusion; ignored with Generative.variant: original);
+# override under Generative.enhanced in your run YAML.
+prediction_type: v  # v | x0 | x0_skip | eps
+zero_terminal_snr: true
+min_snr_gamma: 5.0
+bond_loss_weight: 2.0
+local_dist_loss_weight: 1.0
+clash_loss_weight: 0.5
+ema_decay: 0.995
+val_ratio: 0.05
+se3_equivariant: false  # experimental SE(3) EGNN mode, not validated; keep false
+rotation_augmentation: false
+# SE(3) mode only: add long-range atom-to-residue equivariant coordinate updates.
+se3_long_range: false
+use_bf16: true
+use_grad_checkpoint: false
+num_egnn_layers: null
+num_rbf: 32
+residue_ffn_mult: 2
+dropout: 0.05
+sampler: ddim
+sampling_steps: 50
+ddim_eta: 1.0
+noise_schedule_mode: annealed
+refine_fraction: 0.25
+refine_noise_scale: 0.0
+collective_sigma_res: 3.0
+collective_explore_gain: 2.0
+geometry_refinement: true
+geometry_refinement_iters: 12
+# Sampling-time CA chirality guidance (x0 projection; inverted side chains are
+# rigidly rotated about CA onto the ideal L-CB direction) for steps with
+# t/T <= chirality_guidance_start. _final also applies it to the last readout.
+chirality_guidance: false
+chirality_guidance_start: 0.4
+chirality_guidance_strength: 1.0
+chirality_guidance_final: false

@@ -25,6 +25,7 @@ For computing statistical weights and estimating free energy landscapes, please 
 <li>The main entry point is a single Python script that dispatches different stages of the workflow based on a YAML configuration file.</li>
 <li><code>workflow.py</code> manages cumulative iteration directories and the distinct bootstrap/committor-guided schedules.</li>
 <li>You can train models, perform inference, analyze trajectories, and perform reweighting with a unified interface.</li>
+<li><strong>Enhanced diffusion by default:</strong> the upgraded vector-geometric, zero-terminal-SNR <em>v</em>-prediction diffusion model (<code>utils/model_v2.py</code> + <code>utils/diffusion_v2.py</code>) is used unless a run config explicitly sets <code>Generative.variant: original</code>, which restores the published SchNet + residue-attention model; every training and sampling log states which one ran. Set <code>Workflow.md_engine: openmm</code> to run parallel TMD + unbiased MD with <strong>OpenMM + NVIDIA cuPotential</strong> directly on existing NAMD inputs or native OpenMM systems.</li>
 </ul>
 
 <h2>Workflow Steps</h2>
@@ -77,6 +78,11 @@ For computing statistical weights and estimating free energy landscapes, please 
 <td><code>namd</code></td>
 <td><code>run_namd_workflow()</code></td>
 <td>Run parallel targeted MD followed by unbiased MD with CPU or GPU NAMD commands.</td>
+</tr>
+<tr>
+<td><code>openmm</code></td>
+<td><code>run_openmm_workflow()</code></td>
+<td>Run parallel targeted MD followed by unbiased MD with OpenMM and NVIDIA cuPotential GPU acceleration (selected via <code>Workflow.md_engine: openmm</code>).</td>
 </tr>
 <tr>
 <td><code>riteweight</code></td>
@@ -245,11 +251,11 @@ gen-compas --config workflow.yaml --iteration 0 --rerun_step autonoise_diffusion
     effective_config.yaml
     workflow_manifest.json
     models/diffusion/
-    autonoise/attempt_001/  # when enabled: noise_distribution.png and optional DCDs
+    autonoise/attempt_001/  # when enabled: calibration_report.json, sample_labels.csv, noise_distribution.png, optional DCDs
     generated/
     cluster_targets/
     targets/
-    namd/
+    namd/                   # openmm/ with Workflow.md_engine: openmm
     riteweight/
   1st.Iteration/
     models/diffusion/
@@ -278,7 +284,7 @@ gen-compas --config workflow.yaml --iteration 1 --run_step autonoise_diffusion
 gen-compas --config workflow.yaml --iteration 1 --run_step sample_diffusion
 </code></pre>
 
-<p>VCN training and committor slicing use the same fixed-anchor internal-coordinate implementation as RiteWeight. The workflow validates the atom selection and feature settings before either VCN step runs.</p>
+<p>VCN training and committor slicing use the same internal-coordinate implementation as RiteWeight. By default this is a sequential chain Z-matrix along the selected atoms (distances in nm, angles in rad, every dihedral as its sine and cosine), which is continuous across ±π and free of the fixed-anchor collinearity singularity. The legacy fixed-anchor coordinates are used only when <code>RiteWeight.features.internal_zmat.scheme: fixed_anchor</code> and <code>VCN.zmatrix_scheme: fixed_anchor</code> are both set. RiteWeight standardizes the features (sin/cos pairs jointly) before its cluster partition. The workflow validates the atom selection and feature settings before either VCN step runs.</p>
 
 <p><strong>Available <code>&lt;STEP_NAME&gt;</code> options:</strong></p>
 <ul>
@@ -290,6 +296,7 @@ gen-compas --config workflow.yaml --iteration 1 --run_step sample_diffusion
 <li><code>clustering</code></li>
 <li><code>occupancy</code></li>
 <li><code>namd</code></li>
+<li><code>openmm</code></li>
 <li><code>riteweight</code></li>
 <li><code>fel_estimate</code></li>
 </ul>
@@ -350,6 +357,28 @@ gen-compas-config --config complete.workflow.yaml --validate-only
 
 <p><code>Generative.data.alignment_atomselect</code> defaults to <code>all</code>. Alignment is completed before mean/std construction, so the saved normalization tensors and the coordinates seen during training are derived from the same aligned trajectory.</p>
 
+<p><strong>Enhanced diffusion (default):</strong> Without a <code>Generative.variant</code> key the workflow uses the upgraded pipeline (<code>utils/model_v2.py</code>, <code>utils/diffusion_v2.py</code>, <code>common/diffusion_v2_train.py</code>, <code>common/diffusion_v2_sample.py</code>) configured under <code>Generative.enhanced</code>. The published SchNet + residue-attention model is still available, unchanged, by adding <code>variant: original</code> under <code>Generative</code>:</p>
+
+<ul>
+<li><strong>Architecture:</strong> Vector-Geometric Hierarchical Atom-GNN with Gaussian RBF distance expansions, explicit 1-2/1-3 covalent edge types, vectorized batched k-NN (with automatic row chunking for large complexes <code>N &gt; 2048</code>), AdaLN-Zero time conditioning, and interleaved Pair-Biased Residue Transformer blocks. An SE(3)-equivariant EGNN mode (<code>se3_equivariant: true</code>) is experimental and not yet validated; keep it <code>false</code>.</li>
+<li><strong>Diffusion &amp; physics-aware losses:</strong> Isotropic 3D scalar normalization (avoiding per-axis distortion), true zero-terminal-SNR cosine schedule, zero-CoM <em>v</em>-prediction with floored Min-SNR-&gamma; weighting, and SNR-gated covalent bond-length, 1-3 angle, local pairwise distance, and steric-clash hinge losses.</li>
+<li><strong>Training &amp; sampling stability:</strong> Exponential Moving Average (EMA) weights, held-out validation split for <code>best_model.pt</code>, and native BF16 autocast on Ampere/Hopper/Blackwell GPUs. Sampling supports fast DDIM/DDPM/Heun samplers (default 50 steps) with spherical variance-preserving collective exploration (<code>noise_schedule_mode: annealed</code>) during global fold decisions followed by a deterministic refinement tail with Tweedie <code>x0</code> readout, optional analytical local stereochemistry projection (<code>geometry_refinement: true</code>, &lt;0.05 &Aring; C&alpha; shift), SO(3) Kabsch alignment, and automatic structural diagnostics saved to <code>generation_diagnostics.json</code>.</li>
+<li><strong>Chirality guidance (optional):</strong> <code>chirality_guidance: true</code> rotates side chains with an inverted C&alpha; centre about C&alpha; onto the L configuration in the predicted <code>x0</code> during the late sampling steps (<code>t/T &le; chirality_guidance_start</code>); <code>chirality_guidance_final: true</code> also applies it to the final readout. Both are off by default, and guidance requires a heavy-atom topology.</li>
+<li><strong>Multi-GPU:</strong> <code>Generative.training.distributed.enabled: true</code> trains one model with <code>torchrun</code> data parallelism on the visible GPUs (either model variant). It needs <code>distributed.cache_dir</code>, a host-local directory where one memory-mapped coordinate cache is built before the workers start; <code>distributed.nproc_per_node</code> defaults to all visible GPUs, and <code>training.batch_size</code> is per GPU. <code>Generative.inference.num_gpus</code> (an integer or <code>auto</code>) spreads enhanced-model sampling and AutoNoise pilot batches across GPUs.</li>
+</ul>
+
+<pre><code>Generative:
+  enhanced:
+    prediction_type: "v"              # "v", "x0", "x0_skip", or "eps"
+    zero_terminal_snr: true
+    se3_equivariant: false            # experimental, not validated
+    use_bf16: true
+    sampler: "ddim"                   # "ddim", "ddpm", or "heun"
+    sampling_steps: 50
+    noise_schedule_mode: "annealed"   # collective exploration + deterministic tail
+    geometry_refinement: true         # analytical 1-2 bond + steric clash projection
+</code></pre>
+
 <h3>2. Variational Committor Network (VCN)</h3>
 
 <p>Train and evaluate a committor model to predict transition probabilities between states A and B.</p>
@@ -400,6 +429,56 @@ gen-compas-config --config complete.workflow.yaml --validate-only
 
 <p>TMD templates may use <code>{{TMD_FORCE_CONSTANT}}</code> and <code>{{TARGET_PDB}}</code>. The runner also replaces active <code>TMDk</code> and <code>TMDFile</code> directives directly, so the existing example templates work without conversion.</p>
 
+<h3>5b. OpenMM + NVIDIA cuPotential Sampling (OpenMM)</h3>
+
+<p>Set <code>Workflow.md_engine: openmm</code> to replace the <code>namd</code> stage (and optional <code>initial_unbiased</code> stage) with OpenMM accelerated by <strong>NVIDIA cuPotential</strong> (<code>nv-openmm-plugin</code>) on NVIDIA GPUs (including Hopper and Blackwell). Each target/protocol job runs in an isolated Python worker process pinned to its assigned GPU slot (<code>tools/openmm_md.py</code>), performs linear-ramp targeted MD via <code>RMSDForce</code> + <code>CustomCVForce</code> (matching NAMD's <code>TMDk/N</code> per-atom convention by default), continues seamlessly into unbiased MD, and evaluates collective variables in pure Python (<code>tools/colvars_eval.py</code>) to emit RiteWeight-compatible <code>.colvars.traj</code> files.</p>
+
+<p><strong>Key capabilities:</strong></p>
+<ul>
+<li><strong>Two input modes:</strong>
+  <ul>
+  <li><code>input_mode: namd_templates</code> directly reuses existing <code>NAMD_inputs</code> directories via <code>tools/namd_parser.py</code> (CHARMM <code>.psf</code>/<code>.prm</code>/<code>.str</code>, AMBER <code>.parm7</code>, binary <code>.coor</code>/<code>.vel</code>, <code>.xsc</code>, <code>dcdSelection</code>, and <code>colvars.in</code>).</li>
+  <li><code>input_mode: native</code> supports OpenMM XML force fields, pre-serialized <code>system.xml</code>/<code>state.xml</code>, CHARMM, AMBER, and declarative YAML CV definitions.</li>
+  </ul>
+</li>
+<li><strong>cuPotential optimization:</strong> Automatically folds CHARMM standard Lorentz-Berthelot Lennard-Jones interactions into <code>nv.NonbondedForce</code> while preserving exact NBFIX overrides in sparse interaction groups, and uses <code>nv.LangevinMiddleIntegrator</code> and <code>nv.MonteCarloBarostat</code>. Automatically falls back to stock OpenMM for non-periodic/vacuum systems or CPU execution when <code>cupotential.fallback_to_stock: true</code>.</li>
+<li><strong>Optional HMR, solute DCDs &amp; multi-GPU execution:</strong> Supports hydrogen mass repartitioning (<code>simulation.hydrogen_mass_amu</code>) for 4 fs timesteps, MDTraj-based solute-only unbiased DCD export (<code>simulation.dcd_selection</code>), fast symlink staging (<code>template_copy_mode: symlink_subdirs</code>), and concurrent workers across GPU device slots (<code>execution.gpu.devices</code>, compatible with NVIDIA CUDA MPS for multi-job packing per GPU).</li>
+</ul>
+
+<p><strong>Differences from NAMD:</strong> the Colvars evaluator implements <code>distance</code>, <code>distanceZ</code>, <code>angle</code>, <code>dihedral</code>, <code>rmsd</code>, <code>gyration</code>, and <code>coordNum</code>; a colvar using any other component or <code>customFunction</code> is rejected, and Colvars biases are ignored with a warning. With <code>vdwForceSwitching on</code>, OpenMM switches the Lennard-Jones potential rather than the force, which can matter for CHARMM lipids; a warning is printed.</p>
+
+<pre><code>Workflow:
+  md_engine: "openmm"
+
+OpenMM:
+  input_mode: "namd_templates"        # or "native"
+  template_path: "./NAMD_inputs"
+  tmd_force_constant: 100.0
+  tmd_force_constant_mode: "per_atom" # matches NAMD TMDk/N convention
+  cupotential:
+    enabled: true
+    fallback_to_stock: true
+    fold_charmm_lj: true
+  platform:
+    name: "CUDA"
+    precision: "mixed"
+  simulation:
+    dcd_selection: "protein and not element H"
+    dcd_selection_filename: "Unbiased.noh.{protocol}.dcd"
+  execution:
+    device: "gpu"
+    parallel_jobs: 2
+    gpu:
+      devices: ["0", "1"]
+</code></pre>
+
+<p>See <code>examples/0.DEMO_Trp-cage/trpcage.openmm.workflow.yaml</code> for a complete drop-in example reusing the Trp-cage CHARMM36m inputs:</p>
+
+<pre><code>cd examples/0.DEMO_Trp-cage
+gen-compas --config trpcage.openmm.workflow.yaml --iteration 0 1 2 --dry-run
+gen-compas --config trpcage.openmm.workflow.yaml --iteration 0 1 2 --stepwise
+</code></pre>
+
 <h3>6. RiteWeight (RiteWeight)</h3>
 
 <p>
@@ -420,7 +499,7 @@ Compute statistical weights and aligned training artifacts using the
 
 <p>In a managed workflow, the diffusion export is aligned to the current model's inherited <code>canonical_reference.pdb</code>, rather than to the first frame of each newly collected dataset. Only its coordinates are used; its atoms follow the model topology. One rigid transform is applied to the complete selected complex, preserving relative segment placement.</p>
 
-<p>RiteWeight records a numeric trajectory identifier and frame number in its VCN table. Lagged VCN samples are formed independently within each source trajectory, never across NAMD-job boundaries.</p>
+<p>RiteWeight records a numeric trajectory identifier and frame number in its VCN table. Lagged VCN samples are formed independently within each source trajectory, never across NAMD/OpenMM-job boundaries. Its stationary-distribution solver (<code>stationary_distribution()</code>) also detects empty Voronoi clusters and reducible Markov components via strongly connected components, preventing dead self-loops or transient sinks from producing NaN or collapsed weights.</p>
 
 <h3>7. Weighted FEL Projection (FEL_estimate)</h3>
 
@@ -454,7 +533,7 @@ The parameters that require the most practical attention are the targeted molecu
 </p>
 
 <p>
-For generative sampling, we recommend noise values in the approximate range <code>0</code>–<code>50</code>. Larger values can be useful during the initial iterations, especially when the available trajectories are short or sparse, because they increase the diversity of generated intermediates and help initialize subsequent sampling. After additional transition data have been accumulated, smaller values, typically <code>0</code>–<code>2</code>, are usually sufficient.
+The useful noise range depends on the diffusion model. For the default enhanced model, values up to <code>1</code> give ordinary stochastic sampling and values above <code>1</code> add residue-correlated collective exploration; useful values are roughly <code>0.5</code>–<code>3</code> (default <code>1.5</code>), and much larger values mostly produce outliers. For the original model (<code>Generative.variant: original</code>) we recommend the approximate range <code>0</code>–<code>50</code>: larger values can be useful during the initial iterations, especially when the available trajectories are short or sparse, because they increase the diversity of generated intermediates; after additional transition data have been accumulated, smaller values, typically <code>0</code>–<code>2</code>, are usually sufficient.
 </p>
 
 <p>
@@ -472,9 +551,10 @@ Changing the reverse sampling noise can alter basin occupancy and intermediate y
 <li>PyYAML, tqdm, tensorboard</li>
 </ul>
 
-<p><strong>External simulation requirements:</strong></p>
+<p><strong>External / optional simulation requirements (choose NAMD or OpenMM):</strong></p>
 <ul>
-<li>NAMD with the bundled Colvars module. NAMD 3.0.2 or newer is recommended because 3.0.2 includes important Colvars fixes.</li>
+<li><strong>NAMD (default):</strong> NAMD with the bundled Colvars module. NAMD 3.0.2 or newer is recommended because 3.0.2 includes important Colvars fixes.</li>
+<li><strong>OpenMM + NVIDIA cuPotential (optional, <code>Workflow.md_engine: openmm</code>):</strong> <code>openmm&gt;=8.4</code> and (for NVIDIA GPU acceleration) <code>nv-openmm-plugin&gt;=0.3.5</code> (NVIDIA cuPotential).</li>
 </ul>
 
 <h2>Gen-COMPAS Installation Guide</h2>
@@ -519,6 +599,19 @@ python -m pip install .
 <pre><code>python -m pip install -e .
 </code></pre>
 
+<h3>Optional: Install OpenMM and NVIDIA cuPotential</h3>
+
+<p>To use <code>Workflow.md_engine: openmm</code>, install OpenMM (and optionally NVIDIA cuPotential for GPU acceleration) in the same environment:</p>
+
+<pre><code># Install OpenMM from conda-forge (recommended on Linux)
+conda install -n gen-compas -c conda-forge "openmm&gt;=8.4" -y
+
+# Install Gen-COMPAS with OpenMM + NVIDIA cuPotential optional extras
+python -m pip install ".[openmm,cupotential]"
+</code></pre>
+
+<p>If NVIDIA cuPotential (<code>nv-openmm-plugin</code>) is unavailable on your machine, install only <code>.[openmm]</code> (or set <code>OpenMM.cupotential.enabled: false</code>); OpenMM will still run on CUDA, OpenCL, or CPU.</p>
+
 <h3>Standard Virtual-Environment Installation</h3>
 
 <pre><code>python3 -m venv .venv
@@ -549,10 +642,14 @@ gen-compas --config /path/to/workflow.yaml --iteration 0 1 2
 
 <pre><code>python -c "import torch, mdtraj, MDAnalysis; print('scientific stack ok')"
 python -c "import workflow, common.runner; print('Gen-COMPAS import ok')"
+python -c "import openmm; print('OpenMM', openmm.__version__)"   # if OpenMM is installed
 gen-compas --help
 </code></pre>
 
-<p>The help output should list <code>--run_step</code>, <code>--rerun_step</code>, all valid step names, and both iteration schedules.</p>
+<p>The help output should list <code>--run_step</code>, <code>--rerun_step</code>, all valid step names (including <code>openmm</code>), and both iteration schedules. To run the test suite (GPU cuPotential tests automatically skip when no CUDA GPU is available):</p>
+
+<pre><code>pytest -q
+</code></pre>
 
 <h3>Run Directly from a Source Checkout</h3>
 

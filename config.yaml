@@ -7,6 +7,7 @@
 # Defaults: configs/Workflow.yaml and configs/Workflow.*.yaml (where present).
 Workflow:
   root_dir: "./Iterations"                  # Creates 0th.Iteration, 1st.Iteration, ...
+  md_engine: "namd"                         # "namd" or "openmm" (OpenMM + NVIDIA cuPotential)
   initial_data_folders: []                  # Optional initial folders included in cumulative RiteWeight
   initial_diffusion_data:
     dcd_path: "/PATH/TO/INITIAL/UNBIASED.dcd"
@@ -59,14 +60,22 @@ Generative:
     grad_clip: 1.0                         # Gradient clipping max norm (0.0 to disable)
     num_workers: 16                        # Number of workers for DataLoader (adjust based on CPU/memory)
     save_interval: 50                      # Save model checkpoint every N epochs
+    distributed:                           # Multi-GPU training (torchrun data parallelism)
+      enabled: false
+      nproc_per_node: null                 # null = all visible GPUs; batch_size is per GPU
+      cache_dir: null                      # Required when enabled: host-local coordinate-cache directory
 
   # Runs immediately before sample_diffusion when enabled.
   # Advanced defaults: configs/Generative.autonoise.yaml; output paths are workflow-managed.
   autonoise:
     enabled: false
     reference:
-      state_a: /PATH/TO/STATE_A.dcd
-      state_b: /PATH/TO/STATE_B.dcd
+      # Arbitrary named states; at least two, no fixed upper limit.
+      states:
+        A: /PATH/TO/STATE_A.dcd
+        B: /PATH/TO/STATE_B.dcd
+        C: /PATH/TO/STATE_C.dcd
+        # A state may instead use {dcd_path: /PATH/ALL.dcd, start: 0, stop: 2000}.
     search:
       bounds: [0.5, 5.0]
       refine_rounds: 3
@@ -79,8 +88,40 @@ Generative:
     num_samples: 1000                      # Number of samples to generate
     sample_batch: 100                      # Batch size for sampling (adjust based on GPU memory)
     noise_scale: 1.5                       # Reverse-step noise multiplier
+    num_gpus: 1                            # Enhanced model: >1 or "auto" spreads sampling/AutoNoise over GPUs
 
 
+
+  # Enhanced diffusion settings (model_v2 + diffusion_v2, the default). The legacy paper
+  # model is used only if you explicitly add `variant: original` under Generative.
+  enhanced:
+    prediction_type: "v"                   # "v" (v-prediction + Min-SNR), "x0", or "eps"
+    zero_terminal_snr: true                # Proper cosine schedule reaching ~0 SNR at t=T-1
+    min_snr_gamma: 5.0                     # Min-SNR loss weighting cap
+    bond_loss_weight: 2.0                  # SNR-gated covalent bond-length loss weight
+    local_dist_loss_weight: 1.0            # SNR-gated 1-3 angle + local pairwise distance loss weight
+    clash_loss_weight: 0.5                 # SNR-gated non-bonded steric clash hinge penalty weight
+    ema_decay: 0.995                       # Exponential Moving Average weight decay
+    val_ratio: 0.05                        # Validation split for best_model.pt selection
+    se3_equivariant: false                 # false = frame-aligned vector-GNN; true = SE(3) EGNN (experimental, not validated)
+    rotation_augmentation: false           # Enable with se3_equivariant: true for unaligned ensembles
+    se3_long_range: false                  # SE(3) only: long-range atom-to-residue equivariant updates
+    use_bf16: true                         # Native BF16 autocast on Ampere/Hopper/Blackwell GPUs
+    use_grad_checkpoint: false             # Enable only for very large systems if VRAM is tight
+    num_egnn_layers: null                  # null reuses model.num_schnet_layers
+    num_rbf: 32                            # Gaussian radial basis functions for interatomic distances
+    residue_ffn_mult: 2                    # FFN expansion factor in residue Transformer blocks
+    dropout: 0.05
+    sampler: "ddim"                        # "ddim", "ddpm", or "heun"
+    sampling_steps: 50                     # Fast DDIM steps (50-100); Tweedie readout at final step
+    ddim_eta: 1.0                          # Stochasticity parameter (1.0 = full ancestral variance)
+    noise_schedule_mode: "annealed"        # "annealed" (spherical collective exploration + clean tail) or "constant"
+    refine_fraction: 0.25                  # Final fraction of denoising steps run deterministically
+    refine_noise_scale: 0.0                # Target noise scale during refinement tail
+    collective_sigma_res: 3.0              # Residue correlation length for collective barrier exploration
+    collective_explore_gain: 2.0           # Collective spherical exploration strength when noise_scale > 1
+    geometry_refinement: true              # Fast analytical 1-2 bond + steric clash projection (<0.05 A CA shift)
+    geometry_refinement_iters: 12          # Iterations of local stereochemistry projection
 
 ############ VCN Committor model configuration ############
 # Defaults: configs/VCN.yaml and configs/VCN.*.yaml (where present).
@@ -124,8 +165,15 @@ VCN:
   model_fn       : "PATH/TO/CHECKPOINT"     # Path to trained model file
   slice_dir      : "PATH/TO/Slicing/OUTPUT" # Directory with slicing outputs
   q_variance     :  0.1                     # Half-width around q=0.5; 0.1 selects 0.4 <= q <= 0.6
-  n_targets      :  20                      # First N frames from the configured q slice (no clustering)
+  n_targets      :  20                      # First N frames from the configured q slice (when slice_clustering is off)
   require_n_targets: true                   # Fail rather than emit fewer targets
+  slice_clustering:                         # Optional: cluster the q-window candidates instead of taking the first N
+    enabled: false
+    n_clusters: 10                          # k-means on pairwise distances of atom_selection
+    n_per_cluster: 1                        # centroid-nearest members per cluster
+    select_farthest: true                   # also keep the farthest member of each cluster
+    atom_selection: name CA                 # mdtraj selection
+    random_seed: 0
 
 # Defaults: configs/Clustering.yaml and configs/Clustering.*.yaml (where present).
 Clustering:
@@ -190,6 +238,115 @@ NAMD:
       threads_per_job: 1
       command: ["{namd}", "+p{threads}", "+devices", "{device}", "{config}"]
 
+############ Parallel TMD and unbiased OpenMM (+ cuPotential) simulations ############
+OpenMM:
+  input_mode: "namd_templates"              # "namd_templates" (reuse NAMD_inputs) or "native" (OpenMM XML/CHARMM/AMBER)
+  template_path: "/PATH/TO/NAMD_inputs"     # Template directory staged into each isolated job
+  template_copy_mode: "symlink_subdirs"     # "symlink_subdirs" (fast, avoids duplicating TOP_files) or "copy"
+  output_dir: "./output_openmm"
+  tmd_force_constant: 10000.0               # kcal/mol/Å² (matches NAMD TMDk)
+  tmd_force_constant_mode: "per_atom"       # "per_atom" (NAMD TMDk/N convention) or "total"
+  tmd_update_interval: 50                   # Steps between linear target-RMSD ramp updates
+  existing_job_policy: "error"              # error or skip; existing jobs are never overwritten
+
+  cupotential:
+    enabled: true                           # Accelerate periodic PME systems with NVIDIA nv-openmm-plugin
+    fallback_to_stock: true                 # Automatically fall back to stock OpenMM for vacuum/CPU/unsupported systems
+    fold_charmm_lj: true                    # Move CHARMM standard LJ into NonbondedForce + sparse NBFIX groups
+    com_frequency: 100                      # COM motion removal interval in nv.LangevinMiddleIntegrator
+    box_safety_factor: null                 # Optional explicit NPT box safety headroom (null -> auto)
+
+  platform:
+    name: "CUDA"                            # "CUDA", "OpenCL", "CPU", or "Reference"
+    precision: "mixed"                      # "single", "mixed", or "double"
+    deterministic_forces: false
+
+  # Optional physics overrides (null inherits from NAMD templates in namd_templates mode)
+  simulation:
+    timestep_fs: null                       # e.g. 2.0 or 4.0 (with hydrogen_mass_amu: 3.0 or 4.0)
+    hydrogen_mass_amu: null                 # Optional hydrogen mass repartitioning (HMR)
+    temperature_K: null
+    friction_per_ps: null
+    pressure_bar: null
+    barostat_type: "auto"                   # auto, isotropic, membrane, membrane_constant_area, anisotropic, none
+    barostat_frequency: 25
+    surface_tension_bar_nm: 0.0
+    nonbonded_method: "auto"                # auto, PME, Ewald, CutoffPeriodic, CutoffNonPeriodic, NoCutoff
+    nonbonded_cutoff_nm: null
+    switch_distance_nm: null
+    ewald_error_tolerance: 5.0e-4
+    dispersion_correction: null
+    constraints: "auto"                     # auto, HBonds, AllBonds, HAngles, None
+    rigid_water: true
+    tmd_steps: null
+    tmd_dcd_freq: null
+    tmd_final_rmsd_A: null
+    unbiased_steps: null
+    unbiased_dcd_freq: null
+    colvars_freq: null
+    minimize_before_tmd: false
+    reinitialize_velocities_for_unbiased: null
+    random_seed: null
+    report_interval: 5000
+    dcd_selection: null                     # Optional MDTraj selection for solute-only unbiased DCD
+    dcd_selection_freq: null
+    dcd_selection_filename: null            # Optional filename template e.g. "Unbiased.noh.{protocol}.dcd"
+    dcd_selection_output_suffix: ".noh.dcd"
+
+  # Used when input_mode == "native"
+  native:
+    system_type: "forcefield"               # forcefield, xml, charmm, or amber
+    topology: null                          # PDB, mmCIF, PSF, or PRMTOP
+    system_xml: null                        # Pre-serialized OpenMM System XML (when system_type == xml)
+    forcefield_files: ["amber14-all.xml", "amber14/tip3p.xml"]
+    charmm_parameters: []                   # List of .prm/.str/.rtf files when system_type == charmm
+    colvars_file: null                      # Optional NAMD-format colvars.in
+    cvs: []                                 # Optional declarative YAML CV list
+
+  targets:
+    path: "./output_pdbs"
+    pattern: "*.pdb"
+    recursive: false
+    target_filename: "output.pdb"
+
+  protocols:
+    - name: "A"
+      tmd_template: "TMD.A.conf"
+      unbiased_template: "Unbiased.A.conf"
+      initial_unbiased_template: "Initial.A.conf"
+      coordinates: null
+      state_xml: null
+      velocities: null
+      box_xsc: null
+      tmd_output_prefix: "TMD.A"
+      unbiased_output_prefix: "Unbiased.A"
+      initial_unbiased_output_prefix: "Initial.A"
+    - name: "B"
+      tmd_template: "TMD.B.conf"
+      unbiased_template: "Unbiased.B.conf"
+      initial_unbiased_template: "Initial.B.conf"
+      coordinates: null
+      state_xml: null
+      velocities: null
+      box_xsc: null
+      tmd_output_prefix: "TMD.B"
+      unbiased_output_prefix: "Unbiased.B"
+      initial_unbiased_output_prefix: "Initial.B"
+
+  phases:
+    tmd: true
+    unbiased: true
+
+  execution:
+    device: "gpu"                           # cpu or gpu
+    parallel_jobs: 2                        # Maximum simultaneous OpenMM worker processes
+    dry_run: false
+    cpu:
+      threads_per_job: 4
+    gpu:
+      devices: ["0", "1"]                   # One GPU slot per parallel OpenMM worker
+      threads_per_job: 1
+
 ############ RiteWeight configuration ############
 # Defaults: configs/RiteWeight.yaml and configs/RiteWeight.*.yaml (where present).
 RiteWeight:
@@ -211,7 +368,10 @@ RiteWeight:
   features:
     mode: "internal_zmat"                   # internal_zmat, internal_zmat_cached, or distances
     internal_zmat:
-      atomselect: "protein and name CA"     # MDTraj selection used to construct 3N-6 features
+      atomselect: "protein and name CA"     # MDTraj selection; chain Z-matrix along these atoms
+      # scheme defaults to "sequential" (chain Z-matrix, dihedrals as sin/cos, 4N-9 features).
+      # Set scheme: "fixed_anchor" (and VCN.zmatrix_scheme: "fixed_anchor") only to reproduce the
+      # legacy features, which have +-pi wraps and anchor-collinearity flips.
       atom_order: null                       # Optional explicit zero-based atom index order
       max_atoms: null
       order: "index"
@@ -231,6 +391,8 @@ RiteWeight:
     avg_last: 20
     seed: 2026
     lag: 50
+    # standardize_features defaults to true (z-scored columns, sin/cos pairs scaled jointly) for the
+    # cluster partition only; it defaults to false for the legacy fixed_anchor scheme.
 
   colvars:
     cv: ["CV1", "CV2"]                     # CVs retained for downstream FEL projections
@@ -242,7 +404,8 @@ RiteWeight:
     cvs_to_label: ["CV1", "CV2"]
     basin_A: [0.0, 10.0]
     basin_B: [10.0, 0.0]
-    basin_size: [5.0, 5.0]
+    basin_size: [5.0, 5.0]          # half-widths of A (and of B unless basin_size_B is set)
+    basin_size_B: null               # optional half-widths of B
     k_prefactor: 1.0
     angle_unit: "degree"
 

@@ -1,0 +1,33 @@
+# Top-level defaults for OpenMM (used when Workflow.md_engine: openmm); override under OpenMM in your run YAML.
+# Nested defaults: OpenMM.cupotential.yaml, OpenMM.platform.yaml, OpenMM.simulation.yaml, OpenMM.native.yaml, OpenMM.targets.yaml, OpenMM.phases.yaml, OpenMM.execution.yaml
+input_mode: namd_templates
+template_path: null
+template_copy_mode: symlink_subdirs
+output_dir: ./output_openmm
+tmd_force_constant: 10000.0
+tmd_force_constant_mode: per_atom
+tmd_update_interval: 50
+existing_job_policy: error
+protocols:
+- name: A
+  tmd_template: TMD.A.conf
+  unbiased_template: Unbiased.A.conf
+  initial_unbiased_template: Initial.A.conf
+  coordinates: null
+  state_xml: null
+  velocities: null
+  box_xsc: null
+  tmd_output_prefix: TMD.A
+  unbiased_output_prefix: Unbiased.A
+  initial_unbiased_output_prefix: Initial.A
+- name: B
+  tmd_template: TMD.B.conf
+  unbiased_template: Unbiased.B.conf
+  initial_unbiased_template: Initial.B.conf
+  coordinates: null
+  state_xml: null
+  velocities: null
+  box_xsc: null
+  tmd_output_prefix: TMD.B
+  unbiased_output_prefix: Unbiased.B
+  initial_unbiased_output_prefix: Initial.B

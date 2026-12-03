@@ -18,7 +18,8 @@ def make_config(tmp_path, iteration=0, isolated=True):
         "Workflow": {"root_dir": str(tmp_path / "iterations"), "isolate_steps": isolated,
                      "initial_diffusion_data": {"dcd_path": str(tmp_path / "initial.dcd"),
                                                 "topology_path": str(tmp_path / "top.psf")}},
-        "Generative": {"autonoise": {"enabled": True,
+        # These workflow tests fake the legacy model artifacts, so they pin the legacy variant.
+        "Generative": {"variant": "original", "autonoise": {"enabled": True,
                        "reference": {"state_a": str(tmp_path / "a.dcd"), "state_b": str(tmp_path / "b.dcd")}}},
     })
     resolved = resolve_iteration_config(config, iteration)

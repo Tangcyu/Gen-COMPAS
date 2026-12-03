@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import os
 import warnings
 from pathlib import Path
 from typing import Any, Mapping, Union
@@ -169,12 +170,62 @@ def _iteration_diffusion_epochs(
     return epochs
 
 
+SUPPORTED_MD_ENGINES = ("namd", "openmm")
+SUPPORTED_GENERATIVE_VARIANTS = ("original", "enhanced")
+
+
+DEFAULT_GENERATIVE_VARIANT = "enhanced"
+
+
+def generative_variant_name(config: Mapping[str, Any]) -> str:
+    """Return the validated diffusion variant.
+
+    The enhanced diffusion (``utils/model_v2.py`` + ``utils/diffusion_v2.py``) is the
+    default. The legacy paper model is used only when a run config explicitly sets
+    ``Generative.variant: original``.
+    """
+    generative = config.get("Generative", {})
+    raw = generative.get("variant")
+    variant = str(raw if raw is not None else DEFAULT_GENERATIVE_VARIANT).strip().lower()
+    if variant not in SUPPORTED_GENERATIVE_VARIANTS:
+        raise ValueError(
+            "Generative.variant must be one of "
+            f"{', '.join(SUPPORTED_GENERATIVE_VARIANTS)}; got {raw!r}."
+        )
+    return variant
+
+
+def generative_variant_banner(config: Mapping[str, Any]) -> str:
+    """One log line stating which diffusion implementation a step uses."""
+    if generative_variant_name(config) == "enhanced":
+        return ("Diffusion model: NEW enhanced diffusion (utils/model_v2.py + utils/diffusion_v2.py, "
+                "common/diffusion_v2_train.py / diffusion_v2_sample.py) [default]")
+    return ("Diffusion model: LEGACY original diffusion (paper SchNet + residue attention, "
+            "utils/model.py + utils/diffusion.py) [explicit Generative.variant: original]")
+
+
+def md_engine_name(config: Mapping[str, Any]) -> str:
+    """Return the validated MD engine name (``'namd'`` or ``'openmm'``)."""
+    workflow = config.get("Workflow", {})
+    raw = workflow.get("md_engine", "namd")
+    engine = str(raw if raw is not None else "namd").strip().lower()
+    if engine not in SUPPORTED_MD_ENGINES:
+        raise ValueError(
+            f"Workflow.md_engine must be one of {', '.join(SUPPORTED_MD_ENGINES)}; got {raw!r}."
+        )
+    return engine
+
+
 def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
     """Derive all data-flow paths for one Gen-COMPAS iteration."""
     if iteration < 0:
         raise ValueError("Iteration must be non-negative.")
     resolved = deepcopy(dict(config))
     workflow = resolved["Workflow"]
+    engine = md_engine_name(resolved)
+    workflow["md_engine"] = engine
+    gen_variant = generative_variant_name(resolved)
+    resolved["Generative"]["variant"] = gen_variant
     root = Path(workflow["root_dir"]).expanduser().resolve()
     iteration_dir = root / f"{ordinal(iteration)}.Iteration"
     previous_dir = root / f"{ordinal(iteration - 1)}.Iteration" if iteration else None
@@ -183,6 +234,7 @@ def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
         "root": root,
         "iteration": iteration_dir,
         "initial_namd": root / "0th.Iteration" / "initial_namd",
+        "initial_openmm": root / "0th.Iteration" / "initial_openmm",
         "diffusion_model": iteration_dir / "models" / "diffusion",
         "vcn_model": iteration_dir / "models" / "vcn",
         "generated": iteration_dir / "generated" / "candidates.dcd",
@@ -190,6 +242,7 @@ def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
         "slice": iteration_dir / "committor_slice",
         "targets": iteration_dir / "targets",
         "namd": iteration_dir / "namd",
+        "openmm": iteration_dir / "openmm",
         "riteweight": iteration_dir / "riteweight",
     }
 
@@ -279,16 +332,21 @@ def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
 
     resolved["NAMD"]["output_dir"] = str(paths["namd"])
     resolved["NAMD"]["targets"]["path"] = str(paths["targets"])
+    resolved["OpenMM"]["output_dir"] = str(paths["openmm"])
+    resolved["OpenMM"]["targets"]["path"] = str(paths["targets"])
+
+    md_subdir = "openmm" if engine == "openmm" else "namd"
+    initial_md_path = paths["initial_openmm"] if engine == "openmm" else paths["initial_namd"]
 
     if workflow.get("run_initial_unbiased", False):
-        initial_folders = [str(paths["initial_namd"])]
+        initial_folders = [str(initial_md_path)]
     else:
         initial_folders = [
             str(Path(folder).expanduser().resolve())
             for folder in workflow.get("initial_data_folders", [])
         ]
     cumulative_folders = initial_folders + [
-        str(root / f"{ordinal(index)}.Iteration" / "namd")
+        str(root / f"{ordinal(index)}.Iteration" / md_subdir)
         for index in range(iteration + 1)
     ]
     riteweight = resolved["RiteWeight"]
@@ -321,7 +379,7 @@ def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
     initial_namd["output_dir"] = str(paths["initial_namd"])
     initial_namd["phases"] = {"tmd": False, "unbiased": True}
     initial_namd.pop("targets", None)
-    if workflow.get("run_initial_unbiased", False):
+    if engine == "namd" and workflow.get("run_initial_unbiased", False):
         for protocol in initial_namd["protocols"]:
             initial_template = protocol.get("initial_unbiased_template")
             if not initial_template:
@@ -331,14 +389,34 @@ def resolve_iteration_config(config: Mapping[str, Any], iteration: int) -> dict:
                 )
             protocol["unbiased_template"] = initial_template
 
+    initial_openmm = deepcopy(resolved["OpenMM"])
+    initial_openmm["output_dir"] = str(paths["initial_openmm"])
+    initial_openmm["phases"] = {"tmd": False, "unbiased": True}
+    initial_openmm.pop("targets", None)
+    if engine == "openmm" and workflow.get("run_initial_unbiased", False):
+        omm_mode = str(initial_openmm.get("input_mode", "namd_templates")).strip().lower()
+        for protocol in initial_openmm["protocols"]:
+            if omm_mode == "namd_templates":
+                initial_template = protocol.get("initial_unbiased_template")
+                if not initial_template:
+                    raise ValueError(
+                        f"OpenMM protocol {protocol.get('name')!r} needs "
+                        "initial_unbiased_template when Workflow.run_initial_unbiased is true."
+                    )
+                protocol["unbiased_template"] = initial_template
+            elif protocol.get("initial_unbiased_output_prefix"):
+                protocol["unbiased_output_prefix"] = protocol["initial_unbiased_output_prefix"]
+
     workflow["runtime"] = {
         "iteration": iteration,
+        "md_engine": engine,
         "iteration_dir": str(iteration_dir),
         "training_riteweight_dir": (
             None if training_rw_dir is None else str(training_rw_dir)
         ),
         "initial_folders": initial_folders,
         "initial_namd": initial_namd,
+        "initial_openmm": initial_openmm,
     }
     return resolved
 
@@ -347,7 +425,7 @@ def write_effective_config(config: Mapping[str, Any], path: Union[str, Path]) ->
     """Write a resolved configuration without Python-only path objects."""
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_name(f".{output.name}.tmp")
+    temporary = output.with_name(f".{output.name}.{os.getpid()}.tmp")  # concurrent --run_step writers
     with temporary.open("w", encoding="utf-8") as handle:
         yaml.safe_dump(dict(config), handle, sort_keys=False)
     temporary.replace(output)

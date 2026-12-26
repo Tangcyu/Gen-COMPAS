@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 
 from __future__ import annotations
-import argparse, glob, os, re
+import argparse, contextlib, glob, io, os, re
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Tuple, Optional, Any
 
@@ -16,7 +18,7 @@ from scipy.interpolate import interpn
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
-from common.feature_contract import feature_schema, zmatrix_banner
+from common.feature_contract import feature_schema, resolve_vcn_features, zmatrix_banner
 from common.config import check_diffusion_topology_path, normalize_config_aliases
 from tools.frame_weights import segment_weights_to_frame_weights
 from tools.tensor_table import save_tensor_table
@@ -24,6 +26,7 @@ from utils.mdtraj_io import iterload as quiet_md_iterload
 from utils.mdtraj_io import load as quiet_md_load
 from utils.mdtraj_io import load_frame as quiet_md_load_frame
 from utils.mdtraj_io import load_topology as quiet_md_load_topology
+from utils.mdtraj_io import filter_dcdplugin_messages
 from utils.mdtraj_io import save_psf
 
 try:
@@ -224,6 +227,30 @@ def features_internal_zmat(traj: "md.Trajectory", atom_order: List[int], scheme:
         raise ValueError("internal_zmat needs N>=4 atoms.")
     _, values = get_minimal_internal_coordinates(traj, [index + 1 for index in ao], scheme=scheme)
     return values
+
+
+def features_colvars(df: pd.DataFrame, colvars_cfg: Dict[str, Any]) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+    """Use a few colvars columns as features; periodic columns become (sin, cos) pairs."""
+    columns = list(colvars_cfg["columns"])
+    periodic = set(colvars_cfg.get("periodic") or [])
+    unknown = periodic - set(columns)
+    if unknown:
+        raise ValueError(f"features.colvars.periodic lists unused columns: {sorted(unknown)}")
+    missing = [c for c in columns if c not in df.columns]
+    if missing:
+        raise SystemExit(f"features.colvars.columns missing in colvars file: {missing}")
+    scale = 1.0 if str(colvars_cfg.get("angle_unit", "degree")).lower() == "radian" else np.pi / 180.0
+    blocks, pairs, width = [], [], 0
+    for column in columns:
+        values = df[column].to_numpy(dtype=np.float64)
+        if column in periodic:
+            blocks += [np.sin(values * scale), np.cos(values * scale)]
+            pairs.append((width, width + 1))
+            width += 2
+        else:
+            blocks.append(values)
+            width += 1
+    return np.column_stack(blocks), pairs
 
 
 def standardize_for_clustering(X: np.ndarray, sincos_pairs: List[Tuple[int, int]], eps: float = 1e-12) -> np.ndarray:
@@ -680,6 +707,52 @@ def load_features_npz(path: str) -> Tuple[np.ndarray, Optional[dict]]:
     print(f"[INFO] Loaded features NPZ: {path}  shape={X.shape}")
     return X, meta
 
+def _featurize_trajectory(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Read one DCD once and compute every requested featurization (process worker)."""
+    traj = quiet_md_load(task["dcd"], top=task["top"])
+    if task["stride"] != 1:
+        traj = traj[::task["stride"]]
+    result = {"n_frames": traj.n_frames}
+    primary = task.get("primary")
+    if primary is not None:
+        if primary["mode"] == "distances":
+            result["primary"] = features_distances(traj, primary["atom_pairs"])
+        else:
+            result["primary"] = features_internal_zmat(traj, primary["atoms"], scheme=primary["scheme"])
+    vcn = task.get("vcn")
+    if vcn is not None:
+        # VCN inputs must equal what VCN computes from the box-free diffusion export
+        # and from generated frames, so no minimum-image convention here.
+        traj.unitcell_vectors = None
+        _, result["vcn"] = get_minimal_internal_coordinates(
+            traj, [index + 1 for index in vcn["atoms"]], scheme=vcn["scheme"]
+        )
+    return result
+
+
+def _count_frames(dcd_path: str, stride: int) -> int:
+    with filter_dcdplugin_messages():
+        with md.open(dcd_path) as handle:
+            n_frames = len(handle)
+    return len(range(0, n_frames, stride))
+
+
+def _featurize_all(tasks: List[Dict[str, Any]], num_workers: Optional[int]) -> List[Dict[str, Any]]:
+    """Featurize trajectories in order, in parallel processes when worthwhile.
+
+    Processes, not threads: the DCD message filter redirects process-wide descriptors.
+    """
+    if num_workers is None:
+        num_workers = min(8, len(os.sched_getaffinity(0)))
+    num_workers = max(1, min(int(num_workers), len(tasks)))
+    if num_workers == 1:
+        return [_featurize_trajectory(task) for task in tqdm(tasks)]
+    print(f"[INFO] Featurizing {len(tasks)} trajectories with {num_workers} processes")
+    context = multiprocessing.get_context("spawn")  # safe if the parent holds CUDA/threads
+    with ProcessPoolExecutor(max_workers=num_workers, mp_context=context) as pool:
+        return list(tqdm(pool.map(_featurize_trajectory, tasks), total=len(tasks)))
+
+
 def load_or_compute_features_with_cache(
     *,
     cfg: dict,
@@ -695,6 +768,8 @@ def load_or_compute_features_with_cache(
     atom_pairs: Optional[List[List[int]]],
     # lag support (if you added lag)
     lag: int = 1,
+    # dedicated VCN featurization: {"cfg", "atoms", "scheme"}
+    vcn_spec: Optional[dict] = None,
 ) -> Tuple[
     np.ndarray,
     np.ndarray,
@@ -703,13 +778,14 @@ def load_or_compute_features_with_cache(
     pd.DataFrame,
     List[Tuple[str, str]],
     List[int],
+    Optional[Tuple[np.ndarray, List[str]]],
 ]:
     """
     Returns:
-      X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each
-    It will:
-      - if cache policy says 'read' and cache exists: load X_all and still parse CV/segments by reading colvars and counting frames
-      - else compute X_all normally and write cache
+      X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each, vcn_features
+    ``vcn_features`` is (values, labels) when ``vcn_spec`` is given, else None.
+    Each DCD is read at most once; trajectories with nothing left to compute
+    (cached or colvars features) are only counted.
     """
     feats_cfg = cfg.get("features", {})
     cache_cfg = feats_cfg.get("cache", {})
@@ -717,14 +793,21 @@ def load_or_compute_features_with_cache(
     cache_format = str(cache_cfg.get("format", "csv")).lower()
     cache_path = cache_cfg.get("path", None)
     policy = str(cache_cfg.get("policy", "write_if_missing"))
+    from_colvars = feat_mode == "colvars"
+    if from_colvars:
+        cache_enabled_primary = False  # nothing expensive to cache
+    else:
+        cache_enabled_primary = cache_enabled
 
     # --- Decide cache action ---
-    cache_exists = cache_enabled and cache_path and os.path.exists(cache_path)
+    cache_exists = cache_enabled_primary and cache_path and os.path.exists(cache_path)
     force_recompute = (policy == "force_recompute")
     require_cache = (feat_mode == "internal_zmat_cached")
+    if require_cache and not cache_exists:
+        raise SystemExit("features.mode=internal_zmat_cached but cache file not found.")
 
     # meta for validation
-    meta_expected = cache_meta_dict(
+    meta_expected = None if from_colvars else cache_meta_dict(
         mode=("internal_zmat" if feat_mode in ("internal_zmat", "internal_zmat_cached") else feat_mode),
         cfg_features=feats_cfg,
         top_path=top_path,
@@ -733,38 +816,75 @@ def load_or_compute_features_with_cache(
         pairs=pairs,
     )
 
-    def load_cache():
-        if cache_format == "npz":
-            Xc, meta = load_features_npz(cache_path)
-        else:
-            Xc, meta = load_features_csv(cache_path)
-        # validate meta if present
-        matches = meta is not None and meta_to_string(meta) == meta_to_string(meta_expected)
-        return Xc, matches
+    # ---- cached blocks ----
+    X_cached = None
+    if cache_exists and (require_cache or not force_recompute):
+        print(f"[INFO] Loading features from cache: {cache_path}")
+        loader = load_features_npz if cache_format == "npz" else load_features_csv
+        X_cached, meta = loader(cache_path)
+        if meta is None or meta_to_string(meta) != meta_to_string(meta_expected):
+            if require_cache:
+                raise SystemExit(
+                    "Cached features were created with a different feature schema or config. "
+                    "Use features.mode=internal_zmat and cache.policy=force_recompute first."
+                )
+            print("[INFO] Feature cache schema/config changed; recomputing the cache.")
+            X_cached = None
 
-    # We always need CV_all and segments, so we still loop through pairs to:
-    # - align colvars
-    # - build CV_all
-    # - build seg indices & total frame count
-    CV_list = []
+    vcn_cached = vcn_cache_path = vcn_meta = None
+    if vcn_spec is not None and cache_enabled and cache_path:
+        vcn_cache_path = os.path.splitext(cache_path)[0] + ".vcn_features.npz"
+        vcn_meta = cache_meta_dict("internal_zmat", vcn_spec["cfg"], top_path, stride, lag, pairs)
+        if os.path.exists(vcn_cache_path) and not force_recompute:
+            Xc, meta = load_features_npz(vcn_cache_path)
+            if meta is not None and meta_to_string(meta) == meta_to_string(vcn_meta):
+                vcn_cached = Xc
+
+    primary_task = None
+    if not from_colvars and X_cached is None:
+        primary_task = {
+            "mode": "distances" if feat_mode == "distances" else "internal_zmat",
+            "atoms": zmat_atom_order,
+            "atom_pairs": atom_pairs,
+            "scheme": feats_cfg.get("internal_zmat", {}).get("scheme"),
+        }
+        if feat_mode not in ("internal_zmat", "internal_zmat_cached", "distances"):
+            raise SystemExit(f"Unknown features.mode: {feat_mode}")
+    vcn_task = None
+    if vcn_spec is not None and vcn_cached is None:
+        vcn_task = {"atoms": vcn_spec["atoms"], "scheme": vcn_spec["scheme"]}
+
+    colvars_cfg = dict(feats_cfg.get("colvars") or {})
+    if from_colvars and not colvars_cfg.get("columns"):
+        cv = cfg["colvars"]["cv"]
+        colvars_cfg["columns"] = [cv] if isinstance(cv, str) else list(cv)
+
+    # --- one pass over the DCD files ---
+    if primary_task is None and vcn_task is None:
+        results = [{"n_frames": _count_frames(dcd, stride)} for dcd, _ in pairs]
+    else:
+        tasks = [
+            {"dcd": dcd, "top": top_path, "stride": stride, "primary": primary_task, "vcn": vcn_task}
+            for dcd, _ in pairs
+        ]
+        results = _featurize_all(tasks, feats_cfg.get("num_workers"))
+
+    CV_list, X_list, vcn_list = [], [], []
     seg_start_list, seg_end_list = [], []
     nframes_each = []
     used_pairs = []
     df_save_list = []
 
     offset = 0
-    for pair_index, (dcd_path, col_path) in enumerate(tqdm(pairs)):
-        # load dcd just to know n_frames (mdtraj cheap-ish) unless you want to infer from colvars only
-        traj = quiet_md_load(dcd_path, top=top_path)
+    for pair_index, ((dcd_path, col_path), result) in enumerate(zip(pairs, results)):
+        n_frames = result["n_frames"]
         df = read_colvars_traj(col_path)
-
         if stride != 1:
-            traj = traj[::stride]
             df = df.iloc[::stride].reset_index(drop=True)
 
-        df2, action = maybe_align_colvars(df, traj.n_frames, allow_skip_first)
+        df2, action = maybe_align_colvars(df, n_frames, allow_skip_first)
         if action == "mismatch":
-            msg = f"[WARN] mismatch -> skipped: dcd={traj.n_frames} colvars={len(df)} | {dcd_path}"
+            msg = f"[WARN] mismatch -> skipped: dcd={n_frames} colvars={len(df)} | {dcd_path}"
             if strict:
                 raise SystemExit(msg)
             print(msg)
@@ -812,6 +932,13 @@ def load_or_compute_features_with_cache(
         seg_start_list.append(starts)
         seg_end_list.append(ends)
 
+        if from_colvars:
+            X_list.append(features_colvars(df2, colvars_cfg)[0])
+        elif primary_task is not None:
+            X_list.append(result["primary"])
+        if vcn_task is not None:
+            vcn_list.append(result["vcn"])
+
         CV_list.append(CV)
         nframes_each.append(nF)
         used_pairs.append((dcd_path, col_path))
@@ -826,65 +953,40 @@ def load_or_compute_features_with_cache(
     seg_start = np.concatenate(seg_start_list, axis=0)
     seg_end = np.concatenate(seg_end_list, axis=0)
 
-    # --- Feature cache logic ---
-    if require_cache:
-        if not cache_exists:
-            raise SystemExit("features.mode=internal_zmat_cached but cache file not found.")
-        X_all, cache_matches = load_cache()
-        if not cache_matches:
-            raise SystemExit(
-                "Cached features were created with a different feature schema or config. "
-                "Use features.mode=internal_zmat and cache.policy=force_recompute first."
-            )
-        if X_all.shape[0] != CV_all.shape[0]:
-            raise SystemExit(f"Cached features rows ({X_all.shape[0]}) != total frames from colvars ({CV_all.shape[0]}). "
+    def check_rows(block):
+        if block.shape[0] != offset:
+            raise SystemExit(f"Feature rows ({block.shape[0]}) != total frames from colvars ({offset}). "
                              "Cache does not match current dataset.")
-        return X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each
+        return block
 
-    if cache_enabled and cache_exists and not force_recompute:
-        print(f"[INFO] Loading features from cache: {cache_path}")
-        X_all, cache_matches = load_cache()
-        if cache_matches:
-            if X_all.shape[0] != CV_all.shape[0]:
-                raise SystemExit(f"Cached features rows ({X_all.shape[0]}) != total frames from colvars ({CV_all.shape[0]}). "
-                                 "Cache does not match current dataset.")
-            return X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each
-        print("[INFO] Feature cache schema/config changed; recomputing the cache.")
+    if X_cached is not None:
+        X_all = check_rows(X_cached)
+    else:
+        X_all = check_rows(np.concatenate(X_list, axis=0))
+        if cache_enabled_primary and cache_path:
+            saver = save_features_npz if cache_format == "npz" else save_features_csv
+            saver(cache_path, X_all, meta_expected)
 
-    # --- Compute features because cache missing or force_recompute ---
-    X_list = []
-    offset_check = 0
-    for (dcd_path, col_path), nF in tqdm(zip(used_pairs, nframes_each)):
-        traj = quiet_md_load(dcd_path, top=top_path)
-        if stride != 1:
-            traj = traj[::stride]
-        # compute features for exactly nF frames
-        if traj.n_frames != nF:
-            # mismatch after alignment handling should not happen, but just in case
-            traj = traj[:nF]
-
-        if feat_mode in ("internal_zmat", "internal_zmat_cached"):
-            X = features_internal_zmat(traj, zmat_atom_order, scheme=feats_cfg.get("internal_zmat", {}).get("scheme"))
-        elif feat_mode == "distances":
-            X = features_distances(traj, atom_pairs)
+    vcn_features = None
+    if vcn_spec is not None:
+        if vcn_cached is not None:
+            X_vcn = check_rows(vcn_cached)
         else:
-            raise SystemExit(f"Unknown features.mode: {feat_mode}")
+            X_vcn = check_rows(np.concatenate(vcn_list, axis=0))
+            if vcn_cache_path:
+                save_features_npz(vcn_cache_path, X_vcn, vcn_meta)
+        # Labels depend only on the atom indices; evaluate them on a single dummy frame.
+        topology = quiet_md_load_topology(top_path)
+        dummy = md.Trajectory(
+            np.random.default_rng(0).random((1, topology.n_atoms, 3)).astype(np.float32), topology
+        )
+        with contextlib.redirect_stdout(io.StringIO()):  # no geometry warnings for dummy data
+            labels, _ = get_minimal_internal_coordinates(
+                dummy, [index + 1 for index in vcn_spec["atoms"]], scheme=vcn_spec["scheme"]
+            )
+        vcn_features = (X_vcn, labels)
 
-        if X.shape[0] != nF:
-            raise SystemExit(f"Feature frames ({X.shape[0]}) != colvars frames ({nF}) for {dcd_path}")
-
-        X_list.append(X)
-        offset_check += nF
-
-    X_all = np.concatenate(X_list, axis=0)
-
-    if cache_enabled and cache_path:
-        if cache_format == "npz":
-            save_features_npz(cache_path, X_all, meta_expected)
-        else:
-            save_features_csv(cache_path, X_all, meta_expected)
-
-    return X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each
+    return X_all, CV_all, seg_start, seg_end, df_save_all, used_pairs, nframes_each, vcn_features
 
 # =========================================================
 # === Mismatch report ===
@@ -1260,8 +1362,22 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
     # Standardize features for the cluster partition (default: on, except for the legacy scheme).
     standardize = rw.get("standardize_features")
     if standardize is None:
-        standardize = zmat_scheme == "sequential" or feat_mode == "distances"
+        standardize = zmat_scheme == "sequential" or feat_mode in ("distances", "colvars")
     standardize = bool(standardize)
+
+    # Optional VCN featurization, independent of the RiteWeight one.
+    vcn_cfg = output_cfg.get("vcn", {})
+    vcn_spec = None
+    vcn_features_cfg = resolve_vcn_features(cfg) if bool(vcn_cfg.get("enabled", True)) else None
+    if vcn_features_cfg is not None:
+        vcn_internal = vcn_features_cfg["internal_zmat"]
+        vcn_spec = {
+            "cfg": vcn_features_cfg,
+            "atoms": resolve_zmat_atoms(top_for_sel, vcn_internal),
+            "scheme": zmatrix_scheme_name(vcn_internal.get("scheme")),
+        }
+        print(f"[INFO] VCN features: internal_zmat on {len(vcn_spec['atoms'])} atoms")
+        print(f"[INFO] {zmatrix_banner(vcn_spec['scheme'])}")
 
     # Check the diffusion export before the expensive featurization step.
     diffusion_cfg = output_cfg.get("diffusion", {})
@@ -1279,6 +1395,13 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
             else None,
         )
         print(f"[INFO] diffusion export atoms: {len(diffusion_atoms)}")
+        if vcn_spec is not None:
+            outside = set(vcn_spec["atoms"]) - {int(i) for i in diffusion_atoms}
+            if outside:
+                raise ValueError(
+                    f"{len(outside)} vcn_features atoms are not in the diffusion export; "
+                    "VCN could not be evaluated on generated frames."
+                )
 
 
     (
@@ -1289,6 +1412,7 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
         df_save_all,
         used_pairs,
         nframes_each,
+        vcn_features,
     ) = load_or_compute_features_with_cache(
         cfg=cfg,
         pairs=pairs,
@@ -1300,11 +1424,20 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
         zmat_atom_order=zmat_atom_order,
         atom_pairs=atom_pairs,
         lag=lag,
+        vcn_spec=vcn_spec,
     )
 
     if standardize:
         pairs_sc = (sincos_column_pairs(len(zmat_atom_order), zmat_scheme)
                     if feat_mode in ("internal_zmat", "internal_zmat_cached") else [])
+        if feat_mode == "colvars":
+            periodic = set((cfg["features"].get("colvars") or {}).get("periodic") or [])
+            columns = (cfg["features"].get("colvars") or {}).get("columns") or cv_cols
+            width = 0
+            for column in columns:
+                if column in periodic:
+                    pairs_sc.append((width, width + 1))
+                width += 2 if column in periodic else 1
         X_cluster = standardize_for_clustering(X_all, pairs_sc)
         print(f"[INFO] RiteWeight clustering on standardized features "
               f"({X_all.shape[1]} columns, {len(pairs_sc)} sin/cos pairs scaled jointly)")
@@ -1390,7 +1523,6 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
                delimiter=",", header="segment_index,weight", comments="")
 
     # Torch-native numeric table consumed directly by common.vcn_train.
-    vcn_cfg = output_cfg.get("vcn", {})
     vcn_path = None
     if bool(vcn_cfg.get("enabled", True)):
         vcn_path = os.path.join(out, vcn_cfg.get("filename", "vcn_training.pt"))
@@ -1407,6 +1539,17 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
                 "feature_mode": feat_mode,
                 "feature_dimension": int(X_all.shape[1]),
                 "feature_atomselect": internal_cfg.get("atomselect"),
+            },
+            features=None if vcn_features is None else {
+                "values": vcn_features[0],
+                "labels": vcn_features[1],
+                "spec": {
+                    "atomselect": vcn_spec["cfg"]["internal_zmat"].get("atomselect"),
+                    "atom_order": vcn_spec["cfg"]["internal_zmat"].get("atom_order"),
+                    "max_atoms": vcn_spec["cfg"]["internal_zmat"].get("max_atoms"),
+                    "schema": feature_schema(vcn_spec["scheme"]),
+                    "n_atoms": len(vcn_spec["atoms"]),
+                },
             },
         )
         print(
@@ -1432,6 +1575,7 @@ def run_riteweight(cfg: Dict, check_mismatch: bool = False):
             atomselect=diffusion_cfg.get("atomselect"),
             alignment_atomselect=(
                 diffusion_cfg.get("alignment_atomselect")
+                or (vcn_spec and vcn_spec["cfg"]["internal_zmat"].get("atomselect"))
                 or internal_cfg.get("atomselect")
                 or diffusion_cfg.get("atomselect")
                 or "all"

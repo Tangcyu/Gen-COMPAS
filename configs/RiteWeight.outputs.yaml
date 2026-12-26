@@ -5,6 +5,18 @@ convergence_plot: convergence_delta.png
 vcn:
   enabled: true
   filename: vcn_training.pt
+  # false: VCN uses the RiteWeight.features featurization (computed from the diffusion DCD).
+  # A mapping decouples them: RiteWeight reweights with its own features, and these are
+  # computed in the same pass and embedded in vcn_training.pt for VCN. atomselect and
+  # scheme must match VCN.atomselect and VCN.zmatrix_scheme. Example:
+  # vcn_features:
+  #   mode: internal_zmat
+  #   internal_zmat:
+  #     atomselect: protein and name CA
+  #     atom_order: null
+  #     max_atoms: null
+  #     order: index
+  vcn_features: false
 diffusion:
   enabled: true
   trajectory: diffusion_training.dcd

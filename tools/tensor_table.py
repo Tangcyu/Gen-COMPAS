@@ -17,6 +17,7 @@ def save_tensor_table(
     path: Union[str, Path],
     dataframe: pd.DataFrame,
     metadata: Optional[Mapping[str, Any]] = None,
+    features: Optional[Mapping[str, Any]] = None,
 ) -> list[str]:
     """Save all numeric DataFrame columns as a weights-only-compatible Torch payload."""
     import torch
@@ -39,6 +40,17 @@ def save_tensor_table(
         "metadata": dict(metadata or {}),
     }
 
+    if features is not None:
+        # Precomputed model inputs: one (rows, dim) block, kept out of the columns.
+        values = torch.as_tensor(np.ascontiguousarray(features["values"], dtype=np.float32))
+        if values.ndim != 2 or values.shape != (len(numeric), len(features["labels"])):
+            raise ValueError("Embedded features must have shape (table rows, number of labels).")
+        payload["features"] = {
+            "values": values,
+            "labels": list(features["labels"]),
+            "spec": dict(features["spec"]),
+        }
+
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, output)
@@ -53,6 +65,19 @@ def _torch_load_safe(path: Union[str, Path]):
     except TypeError:
         # ``weights_only`` was added after older supported PyTorch releases.
         return torch.load(path, map_location="cpu")
+
+
+def load_tensor_features(path: Union[str, Path]) -> Optional[dict]:
+    """Return the feature block embedded by :func:`save_tensor_table`, if any."""
+    payload = _torch_load_safe(path)
+    block = payload.get("features") if isinstance(payload, dict) else None
+    if block is None:
+        return None
+    return {
+        "values": block["values"].numpy(),
+        "labels": list(block["labels"]),
+        "spec": dict(block["spec"]),
+    }
 
 
 def load_tensor_table(path: Union[str, Path]) -> pd.DataFrame:

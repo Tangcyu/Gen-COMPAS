@@ -3,7 +3,8 @@ device: cuda:0
 label: committor
 sampling_path: .
 z_matrix: true
-# zmatrix_scheme: sequential (default). Must match RiteWeight.features.internal_zmat.scheme.
+# zmatrix_scheme: sequential (default). atomselect and zmatrix_scheme must match
+# RiteWeight.outputs.vcn.vcn_features when it is set, else RiteWeight.features.internal_zmat.
 use_all: false
 pair_distance: false
 dcdfile: null

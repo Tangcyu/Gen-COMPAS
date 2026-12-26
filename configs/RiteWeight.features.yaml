@@ -1,5 +1,13 @@
 # Defaults for RiteWeight.features; override under RiteWeight.features in your run YAML.
+# mode: internal_zmat, internal_zmat_cached, distances, or colvars (few CVs; then set
+# outputs.vcn.vcn_features so that VCN keeps its structural features).
 mode: internal_zmat
+# Parallel featurization processes (null: up to 8; 1: serial).
+num_workers: null
+colvars:
+  columns: null        # null uses RiteWeight.colvars.cv
+  periodic: []         # columns that are angles, encoded as sin/cos
+  angle_unit: degree
 internal_zmat:
   atomselect: protein and name CA
   atom_order: null

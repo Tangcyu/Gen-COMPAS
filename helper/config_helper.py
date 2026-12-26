@@ -135,6 +135,7 @@ ENUM_FIELDS = {
         "internal_zmat",
         "internal_zmat_cached",
         "distances",
+        "colvars",
     ),
     "RiteWeight.features.cache.policy": ("write_if_missing", "force_recompute"),
     "RiteWeight.committor_labels.angle_unit": ("degree", "radian"),

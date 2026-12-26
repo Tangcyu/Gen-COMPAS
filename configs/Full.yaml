@@ -413,6 +413,11 @@ RiteWeight:
     angle_unit: degree
   features:
     mode: internal_zmat
+    num_workers: null
+    colvars:
+      columns: null
+      periodic: []
+      angle_unit: degree
     internal_zmat:
       atomselect: protein and name CA
       atom_order: null
@@ -436,6 +441,7 @@ RiteWeight:
     vcn:
       enabled: true
       filename: vcn_training.pt
+      vcn_features: false
     diffusion:
       enabled: true
       trajectory: diffusion_training.dcd

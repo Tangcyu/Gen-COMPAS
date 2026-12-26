@@ -25,8 +25,8 @@ from vcn.zmatrix import (
     get_pair_distances,
     get_minimal_internal_coordinates,
 )
-from tools.tensor_table import load_tensor_table
-from common.feature_contract import validate_riteweight_vcn_featurization, zmatrix_banner
+from tools.tensor_table import load_tensor_features, load_tensor_table
+from common.feature_contract import feature_schema, validate_riteweight_vcn_featurization, zmatrix_banner
 from utils.mdtraj_io import load as quiet_md_load
 
 # =========================================================
@@ -96,6 +96,43 @@ def load_training_trajectories(
         traj = traj[::int(stride)]
 
     return traj
+
+
+def load_embedded_features(path0, traj_fns, stride, config):
+    """Return RiteWeight's precomputed VCN inputs as a DataFrame, or None to use the DCD.
+
+    Used only when every table carries features made with this VCN featurization
+    (``RiteWeight.outputs.vcn.vcn_features``).
+    """
+    if (config.get("use_all", False) or config.get("pair_distance", False)
+            or not config.get("atomselect")):
+        return None
+    if isinstance(traj_fns, str):
+        traj_fns = [traj_fns]
+    paths = [fn if os.path.isabs(fn) else os.path.join(path0, fn) for fn in traj_fns or []]
+    if not paths or not all(fn.lower().endswith((".pt", ".pth")) for fn in paths):
+        return None
+
+    schema = feature_schema(config.get("zmatrix_scheme"))
+    blocks, labels = [], None
+    for path in paths:
+        block = load_tensor_features(path)
+        if block is None:
+            return None
+        spec = block["spec"]
+        if (spec.get("atomselect") != config.get("atomselect") or spec.get("schema") != schema
+                or spec.get("atom_order") is not None or spec.get("max_atoms") is not None
+                or (labels is not None and block["labels"] != labels)):
+            print(f"[WARN] features embedded in {path} do not match VCN; recomputing from the DCD.")
+            return None
+        labels = block["labels"]
+        blocks.append(block["values"])
+
+    values = np.concatenate(blocks, axis=0)
+    if stride is not None:
+        values = values[::int(stride)]
+    print(f"Using VCN features precomputed by RiteWeight ({values.shape[0]} frames, {values.shape[1]} features).")
+    return pd.DataFrame(values, columns=labels)
 
 
 def load_dcd_trajectories(path0, dcdfile, topfile, stride):
@@ -212,9 +249,13 @@ def train_committor_model(config, riteweight_config=None):
         cvs = ["s" + cv for cv in cvs] + ["c" + cv for cv in cvs]
 
     if use_z_matrix:
-        dcdtraj = load_dcd_trajectories(path0, dcdfile, topfile, stride)
-        z_data, labels = convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all, pair_distance,
-                                            scheme=config.get("zmatrix_scheme"))
+        z_data = load_embedded_features(path0, traj_fns, stride, config)
+        if z_data is not None:
+            labels = list(z_data.columns)
+        else:
+            dcdtraj = load_dcd_trajectories(path0, dcdfile, topfile, stride)
+            z_data, labels = convert_to_zmatrix(dcdtraj, atomselect, atomindex, topfile, path0, use_all,
+                                                pair_distance, scheme=config.get("zmatrix_scheme"))
         if len(traj) != len(z_data):
             raise ValueError(
                 "VCN table/DCD frame mismatch after stride: "

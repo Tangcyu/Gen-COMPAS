@@ -131,10 +131,12 @@ VCN:
   label          : "test"
 
   sampling_path  : "."
+  # With RiteWeight.outputs.vcn.vcn_features set, training reads the features stored in traj_fns;
+  # atomselect and zmatrix_scheme below must match vcn_features (otherwise RiteWeight.features).
   z_matrix       : True
   use_all        : False
   pair_distance  : False
-  dcdfile        : ["./output_riteweight/diffusion_training.dcd"]
+  dcdfile        : ["./output_riteweight/diffusion_training.dcd"]   # Recomputed from here only without stored features
   traj_fns       : ["./output_riteweight/vcn_training.pt"]
   topfile        : "./output_riteweight/diffusion_training.psf"
   atomindex      : []
@@ -366,7 +368,12 @@ RiteWeight:
     strict: true
 
   features:
-    mode: "internal_zmat"                   # internal_zmat, internal_zmat_cached, or distances
+    mode: "internal_zmat"                   # internal_zmat, internal_zmat_cached, distances, or colvars
+    num_workers: null                        # Parallel featurization processes (null: up to 8; 1: serial)
+    colvars:                                 # Used only when mode is colvars (set outputs.vcn.vcn_features)
+      columns: null                          # null uses RiteWeight.colvars.cv
+      periodic: []                           # Angle columns, encoded as sin/cos
+      angle_unit: "degree"
     internal_zmat:
       atomselect: "protein and name CA"     # MDTraj selection; chain Z-matrix along these atoms
       # scheme defaults to "sequential" (chain Z-matrix, dihedrals as sin/cos, 4N-9 features).
@@ -416,6 +423,17 @@ RiteWeight:
     vcn:
       enabled: true
       filename: "vcn_training.pt"           # Tensor table loadable with torch.load
+      # false: VCN shares RiteWeight.features above. A mapping gives VCN its own (higher-dimensional)
+      # features, computed in the same DCD pass and stored in vcn_training.pt, so RiteWeight can use
+      # few CVs. atomselect/scheme must match VCN.atomselect/zmatrix_scheme.
+      vcn_features: false
+      # vcn_features:
+      #   mode: "internal_zmat"
+      #   internal_zmat:
+      #     atomselect: "protein and name CA"
+      #     atom_order: null
+      #     max_atoms: null
+      #     order: "index"
     diffusion:
       enabled: true
       trajectory: "diffusion_training.dcd"
